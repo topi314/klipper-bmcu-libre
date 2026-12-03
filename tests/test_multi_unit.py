@@ -1,0 +1,175 @@
+"""
+Multi-unit support: several [bmcu_feeder NAME] sections on one printer,
+[bmcu_channel N] with global ids mapped to (unit, index).
+"""
+
+import pytest
+
+from klippy.extras.bmcu_feeder import (BmcuFeeder, BmcuChannel, BmcuRegistry,
+                                       load_config, load_config_prefix)
+from tests.conftest import (MockSerial, MockConfig, MockPrinter, MockGcmd,
+                            MockIdleTimeout, MockPauseResume)
+
+SER_A = '/dev/serial/by-path/platform-a-port0'
+SER_B = '/dev/serial/by-path/platform-b-port0'
+
+
+def _cfg(printer, name, params):
+    c = MockConfig(params, name=name)
+    c.printer = printer
+    return c
+
+
+def _build(monkeypatch, channels, feeders=(('a', SER_A), ('b', SER_B))):
+    """channels: {global_id: {params}}; feeders: (unit or None, serial)."""
+    printer = MockPrinter()
+    printer._objects['idle_timeout'] = MockIdleTimeout()
+    printer._objects['pause_resume'] = MockPauseResume()
+    serials = {}
+
+    def mock_serial_cls():
+        ms = MockSerial()
+        serials.setdefault('_order', []).append(ms)
+        return ms
+
+    monkeypatch.setattr('klippy.extras.bmcu_feeder.serial.Serial',
+                        mock_serial_cls)
+    fs = {}
+    for unit, port in feeders:
+        name = 'bmcu_feeder' if unit is None else 'bmcu_feeder %s' % unit
+        cfg = _cfg(printer, name, {'serial': port})
+        fs[unit] = (load_config if unit is None else load_config_prefix)(cfg)
+    for ch_id, params in channels.items():
+        name = 'bmcu_channel %d' % ch_id
+        printer.add_object(name, BmcuChannel(_cfg(printer, name, params)))
+    return printer, fs, serials
+
+
+def _connect(printer):
+    for cb in printer._event_handlers.get('klippy:connect', []):
+        cb()
+
+
+def _serial_of(feeder):
+    return feeder._serial._serial
+
+
+SIX = {
+    0: {'unit': 'a', 'index': 0}, 1: {'unit': 'a', 'index': 1},
+    2: {'unit': 'a', 'index': 2}, 3: {'unit': 'a', 'index': 3},
+    4: {'unit': 'b', 'index': 0}, 5: {'unit': 'b', 'index': 1},
+}
+
+
+class TestMultiUnit:
+
+    def test_named_feeder_object_names(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        assert printer.lookup_object('bmcu_feeder a') is fs['a']
+        assert printer.lookup_object('bmcu_feeder b') is fs['b']
+        assert isinstance(printer.lookup_object('bmcu'), BmcuRegistry)
+        assert fs['a'].unit == 'a' and fs['b'].unit == 'b'
+
+    def test_channels_split_by_unit(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        assert sorted(fs['a']._channels) == [0, 1, 2, 3]
+        assert sorted(fs['b']._channels) == [4, 5]
+        assert fs['b']._by_index[0].channel_id == 4
+
+    def test_run_routes_to_owner_with_physical_index(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        sa, sb = _serial_of(fs['a']), _serial_of(fs['b'])
+        sa._written = sb._written = b""
+        run = printer.lookup_object('gcode')._commands['BMCU_RUN']
+        run(MockGcmd({'CHANNEL': 5}))
+        assert sb._written == b"RUN 1\n"
+        assert sa._written == b""
+        run(MockGcmd({'CHANNEL': 2}))
+        assert sa._written == b"RUN 2\n"
+
+    def test_unconfigured_channel_reports(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        gcmd = MockGcmd({'CHANNEL': 7})
+        printer.lookup_object('gcode')._commands['BMCU_STOP'](gcmd)
+        assert "not configured" in gcmd._responses[0]
+
+    def test_status_line_maps_index_to_global_channel(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        fs['b']._dispatch_status_line(
+            "STATUS ok ch=0 ins=1 fil=1 mot=0 spd=0 dir=FWD mm=12.5 mag=ok "
+            "ch=1 ins=1 fil=0 mot=0 spd=0 dir=FWD mm=0.0 mag=ok")
+        ch4 = printer.lookup_object('bmcu_channel 4')
+        ch0 = printer.lookup_object('bmcu_channel 0')
+        assert ch4.state['filament_present'] is True
+        assert ch4.state['feed_mm'] == 12.5
+        assert ch0.state['filament_present'] is False
+
+    def test_registry_status_merges_units(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        st = printer.lookup_object('bmcu').get_status(0.)
+        assert sorted(st['channels'], key=int) == ['0', '1', '2', '3', '4', '5']
+        assert st['channels']['4']['unit'] == 'b'
+        assert st['channels']['4']['index'] == 0
+        assert st['units'] == ['a', 'b']
+
+    def test_status_command_lists_all_units(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        gcmd = MockGcmd({})
+        printer.lookup_object('gcode')._commands['BMCU_STATUS'](gcmd)
+        out = gcmd._responses[0]
+        assert "unit a" in out and "unit b" in out
+
+    def test_disconnect_single_unit(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        monkeypatch.setattr('klippy.extras.bmcu_feeder._time.sleep',
+                            lambda s: None)
+        gcmd = MockGcmd({'UNIT': 'b'})
+        printer.lookup_object('gcode')._commands['BMCU_DISCONNECT'](gcmd)
+        assert fs['b']._serial is None
+        assert fs['a']._serial is not None
+        run = printer.lookup_object('gcode')._commands['BMCU_RUN']
+        with pytest.raises(Exception):
+            run(MockGcmd({'CHANNEL': 4}))
+
+    def test_duplicate_index_in_unit_rejected(self, monkeypatch):
+        chans = {0: {'unit': 'a', 'index': 0}, 1: {'unit': 'a', 'index': 0}}
+        printer, fs, _ = _build(monkeypatch, chans, feeders=(('a', SER_A),))
+        with pytest.raises(Exception, match="connector index 0"):
+            fs['a']._handle_connect()
+
+    def test_unknown_unit_rejected(self, monkeypatch):
+        chans = {0: {'unit': 'a'}, 4: {'unit': 'c', 'index': 0}}
+        printer, fs, _ = _build(monkeypatch, chans, feeders=(('a', SER_A),))
+        with pytest.raises(Exception, match="bmcu_feeder c"):
+            printer.lookup_object('bmcu')._handle_connect()
+
+    def test_high_channel_requires_index(self, monkeypatch):
+        printer = MockPrinter()
+        with pytest.raises(Exception):
+            BmcuChannel(_cfg(printer, 'bmcu_channel 4', {'unit': 'b'}))
+
+    def test_duplicate_unit_rejected(self, monkeypatch):
+        with pytest.raises(Exception, match="defined twice"):
+            _build(monkeypatch, {}, feeders=(('a', SER_A), ('a', SER_B)))
+
+    def test_default_unit_unchanged(self, monkeypatch):
+        """Single unnamed unit: channels without unit/index behave as before."""
+        chans = {0: {}, 2: {}}
+        printer, fs, _ = _build(monkeypatch, chans, feeders=((None, SER_A),))
+        _connect(printer)
+        f = fs[None]
+        assert printer.lookup_object('bmcu_feeder') is f
+        assert sorted(f._channels) == [0, 2]
+        s = _serial_of(f)
+        s._written = b""
+        printer.lookup_object('gcode')._commands['BMCU_RUN'](MockGcmd({'CHANNEL': 2}))
+        assert s._written == b"RUN 2\n"
+        st = f.get_status(0.)
+        assert set(st['channels']) == {'0', '2'}

@@ -153,8 +153,22 @@ class BmcuChannel:
     def __init__(self, config):
         self.printer = config.get_printer()
         self.name = config.get_name()
-        # Parse channel_id from section name: "bmcu_channel 0" -> 0
+        # Parse channel_id from section name: "bmcu_channel 0" -> 0.
+        # channel_id is the GLOBAL id used by every gcode command and the
+        # status object; it must be unique across all BMCU units.
         self.channel_id = int(self.name.split()[-1])
+        # Multi-unit support: which [bmcu_feeder NAME] owns this channel
+        # (None = the unnamed [bmcu_feeder]) and which physical connector
+        # (0-3) on that unit it is. index defaults to channel_id so a
+        # single-unit config with [bmcu_channel 0..3] is unchanged.
+        self.unit = config.get('unit', None)
+        if self.unit is not None:
+            self.unit = self.unit.strip() or None
+        if self.channel_id > 3:
+            self.index = config.getint('index', minval=0, maxval=3)
+        else:
+            self.index = config.getint('index', self.channel_id,
+                                       minval=0, maxval=3)
         gcode_macro = self.printer.load_object(config, 'gcode_macro')
         self.extruder = config.get('extruder', None)
         self.event_delay = config.getfloat('event_delay', 3., minval=0.)
@@ -262,6 +276,11 @@ class BmcuFeeder:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object('gcode')
+        # "bmcu_feeder" -> unit None (the default unit);
+        # "bmcu_feeder b" -> unit "b".
+        self.object_name = config.get_name()
+        parts = self.object_name.split(None, 1)
+        self.unit = parts[1].strip() if len(parts) > 1 else None
         self.serial_port = config.get('serial')
         # Warn if serial path is bare ttyUSB/ttyACM — unstable across reboots
         if ('ttyUSB' in self.serial_port or 'ttyACM' in self.serial_port) \
@@ -274,28 +293,58 @@ class BmcuFeeder:
         self.poll_interval = config.getfloat('poll_interval', 0.5, minval=0.1)
         self._serial = None
         self._poll_timer_handle = None
-        self._channels = {}
+        self._channels = {}      # global channel_id -> BmcuChannel
+        self._by_index = {}      # physical connector 0-3 -> BmcuChannel
         self._estimated_print_time = None
         self.printer.register_event_handler("klippy:connect",
                                             self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
         self.printer.register_event_handler("klippy:disconnect",
                                             self._handle_disconnect)
-        self.printer.add_object('bmcu_feeder', self)
-        self._register_commands()
+        self.printer.add_object(self.object_name, self)
+        # The feeder-wide gcode commands are registered once per printer by
+        # the shared registry, which routes CHANNEL=N to the owning unit.
+        BmcuRegistry.get(self.printer).add_feeder(self)
+
+    def _unit_label(self):
+        return self.unit if self.unit is not None else "default"
+
+    def _discover_channels(self):
+        """Return every BmcuChannel object, keyed by global channel id."""
+        found = {}
+        lookup_objects = getattr(self.printer, 'lookup_objects', None)
+        if lookup_objects is not None:
+            for name, obj in lookup_objects('bmcu_channel'):
+                if isinstance(obj, BmcuChannel):
+                    found[obj.channel_id] = obj
+        else:
+            for i in range(4):
+                try:
+                    found[i] = self.printer.lookup_object('bmcu_channel %d' % i)
+                except Exception:
+                    pass
+        return found
 
     def _handle_connect(self):
         """Discover channels and open serial port."""
-        # Discover BmcuChannel objects created by load_config_prefix
-        for i in range(4):
-            try:
-                ch = self.printer.lookup_object('bmcu_channel %d' % i)
-                self._channels[i] = ch
-            except Exception:
-                pass
+        # Discover BmcuChannel objects created by load_config_prefix and
+        # keep the ones whose `unit` names this feeder.
+        for ch_id, ch in sorted(self._discover_channels().items()):
+            if getattr(ch, 'unit', None) != self.unit:
+                continue
+            index = getattr(ch, 'index', ch_id)
+            if index in self._by_index:
+                raise self.printer.config_error(
+                    "BMCU unit %s: [bmcu_channel %d] and [bmcu_channel %d] "
+                    "both use connector index %d" % (
+                        self._unit_label(), self._by_index[index].channel_id,
+                        ch_id, index))
+            self._channels[ch_id] = ch
+            self._by_index[index] = ch
         if not self._channels:
             raise self.printer.config_error(
-                "BMCU: no [bmcu_channel N] sections found in config")
+                "BMCU unit %s: no [bmcu_channel N] sections found in config"
+                % self._unit_label())
         self._register_sensor_commands()
         # Open serial
         try:
@@ -376,40 +425,6 @@ class BmcuFeeder:
             self._serial.disconnect()
             self._serial = None
 
-    def _register_commands(self):
-        """Register the five feeder-wide GCode commands.
-
-        SET_BMCU_SENSOR mux commands are registered per-channel after channel
-        discovery in _handle_connect, once _channels is populated.
-        """
-        self.gcode.register_command(
-            'BMCU_RUN', self._cmd_run,
-            desc="Run BMCU feeder motor: BMCU_RUN CHANNEL=0")
-        self.gcode.register_command(
-            'BMCU_STOP', self._cmd_stop,
-            desc="Stop BMCU feeder motor: BMCU_STOP CHANNEL=0")
-        self.gcode.register_command(
-            'BMCU_STATUS', self._cmd_status,
-            desc="Print per-channel BMCU status table")
-        self.gcode.register_command(
-            'BMCU_SPEED', self._cmd_speed,
-            desc="Set BMCU motor speed: BMCU_SPEED CHANNEL=0 SPEED=75")
-        self.gcode.register_command(
-            'BMCU_DIR', self._cmd_dir,
-            desc="Set BMCU motor direction: BMCU_DIR CHANNEL=0 DIR=FWD")
-        self.gcode.register_command(
-            'BMCU_RESET_FEED', self._cmd_reset_feed,
-            desc="Reset BMCU feed distance counter: BMCU_RESET_FEED [CHANNEL=0]")
-        self.gcode.register_command(
-            'BMCU_ENABLE', self._cmd_enable,
-            desc="Send ENABLE to BMCU firmware (init hardware)")
-        self.gcode.register_command(
-            'BMCU_DISCONNECT', self._cmd_disconnect,
-            desc="Disconnect BMCU serial port (for flashing)")
-        self.gcode.register_command(
-            'BMCU_CONNECT', self._cmd_connect,
-            desc="Reconnect BMCU serial port after flashing")
-
     def _cmd_enable(self, gcmd):
         if self._serial is None:
             gcmd.respond_info("BMCU: not connected — run BMCU_CONNECT first")
@@ -462,29 +477,30 @@ class BmcuFeeder:
                 desc="Enable/disable BMCU sensor for channel %d" % ch_id)
 
     def _cmd_run(self, gcmd):
-        ch_id = gcmd.get_int('CHANNEL', minval=0, maxval=3)
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
         if ch_id not in self._channels:
             gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
             return
-        self._serial.send("RUN %d\n" % ch_id)
+        self._serial.send("RUN %d\n" % self._channels[ch_id].index)
 
     def _cmd_stop(self, gcmd):
-        ch_id = gcmd.get_int('CHANNEL', minval=0, maxval=3)
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
         if ch_id not in self._channels:
             gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
             return
-        self._serial.send("STOP %d\n" % ch_id)
+        self._serial.send("STOP %d\n" % self._channels[ch_id].index)
 
     def _cmd_speed(self, gcmd):
-        ch_id = gcmd.get_int('CHANNEL', minval=0, maxval=3)
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
         speed = gcmd.get_int('SPEED', minval=0, maxval=100)
         if ch_id not in self._channels:
             gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
             return
-        self._serial.send("SPEED %d %d\n" % (ch_id, speed))
+        ch = self._channels[ch_id]
+        self._serial.send("SPEED %d %d\n" % (ch.index, speed))
 
     def _cmd_dir(self, gcmd):
-        ch_id = gcmd.get_int('CHANNEL', minval=0, maxval=3)
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
         direction = gcmd.get('DIR')
         if direction not in ('FWD', 'REV'):
             raise gcmd.error("BMCU: DIR must be FWD or REV, got '%s'" % direction)
@@ -496,10 +512,10 @@ class BmcuFeeder:
             wire_dir = 'REV' if direction == 'FWD' else 'FWD'
         else:
             wire_dir = direction
-        self._serial.send("DIR %d %s\n" % (ch_id, wire_dir))
+        self._serial.send("DIR %d %s\n" % (ch.index, wire_dir))
 
     def _cmd_reset_feed(self, gcmd):
-        ch_id = gcmd.get_int('CHANNEL', default=None, minval=0, maxval=3)
+        ch_id = gcmd.get_int('CHANNEL', default=None, minval=0)
         if ch_id is not None:
             if ch_id not in self._channels:
                 gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
@@ -516,8 +532,12 @@ class BmcuFeeder:
                 self._reset_activity_tracker(ch)
             gcmd.respond_info("BMCU all channels feed counter reset")
 
-    def _cmd_status(self, gcmd):
-        lines = ["BMCU Status:"]
+    def _status_lines(self):
+        if self.unit is None:
+            lines = ["BMCU Status:"]
+        else:
+            lines = ["BMCU Status (unit %s%s):" % (
+                self.unit, "" if self._serial is not None else ", disconnected")]
         lines.append("%-4s %-8s %-7s %-6s %-5s %-9s %-8s" %
                      ("CH", "Filament", "Motor", "Speed", "Dir", "Feed(mm)", "Magnet"))
         lines.append("-" * 55)
@@ -532,7 +552,10 @@ class BmcuFeeder:
                 s.get('feed_mm', 0.0),
                 s.get('mag_status', '?'),
             ))
-        gcmd.respond_info('\n'.join(lines))
+        return lines
+
+    def _cmd_status(self, gcmd):
+        gcmd.respond_info('\n'.join(self._status_lines()))
 
     def _poll_status(self, eventtime):
         """Reactor timer callback — drain queued lines, send STATUS query, reschedule."""
@@ -547,10 +570,9 @@ class BmcuFeeder:
     def _dispatch_status_line(self, line):
         """Parse a STATUS ok response and update per-channel state dicts."""
         for m in _STATUS_FIELD_RE.finditer(line):
-            ch_id = int(m.group(1))
-            if ch_id not in self._channels:
+            ch = self._by_index.get(int(m.group(1)))
+            if ch is None:
                 continue
-            ch = self._channels[ch_id]
             old_state = dict(ch.state)
             ch.state.update({
                 'channel_inserted': m.group(2) == '1',
@@ -831,30 +853,175 @@ class BmcuFeeder:
     def get_status(self, eventtime):
         """Return a new dict each call for Moonraker change detection."""
         return {
-            'channels': {
-                str(ch_id): {
-                    'filament_present': bool(
-                        ch.state.get('filament_present', False)),
-                    'motor_running': bool(ch.state.get('motor_running', False)),
-                    'feed_mm': float(ch.state.get('feed_mm', 0.0)),
-                    'speed': int(ch.state.get('speed', 0)),
-                    'direction': str(ch.state.get('direction', 'FWD')),
-                    'mag_status': str(ch.state.get('mag_status', 'unknown')),
-                    'sensor_enabled': bool(ch.sensor_enabled),
-                    'feed_mm_since_reset': float(
-                        ch.state.get('feed_mm', 0.0) - ch._feed_mm_at_reset),
-                    'stall_count': int(ch._lifetime_stall_count),
-                    'stall_min_rate_mms': float(
-                        ch.min_commanded_mm / ch.stall_timeout_s),
-                    'seconds_since_movement': float(
-                        eventtime - ch._last_movement_time)
-                        if ch._last_movement_time is not None else 0.0,
-                    'commanded_since_movement': float(
-                        ch._commanded_since_movement),
-                    'encoder_fault': bool(ch._mag_faulted),
-                }
-                for ch_id, ch in self._channels.items()
+            'unit': self.unit,
+            'connected': self._serial is not None,
+            'channels': self._channel_status(eventtime),
+        }
+
+    def _channel_status(self, eventtime):
+        """Per-channel status dicts keyed by global channel id (string)."""
+        return {
+            str(ch_id): {
+                'filament_present': bool(
+                    ch.state.get('filament_present', False)),
+                'motor_running': bool(ch.state.get('motor_running', False)),
+                'feed_mm': float(ch.state.get('feed_mm', 0.0)),
+                'speed': int(ch.state.get('speed', 0)),
+                'direction': str(ch.state.get('direction', 'FWD')),
+                'mag_status': str(ch.state.get('mag_status', 'unknown')),
+                'sensor_enabled': bool(ch.sensor_enabled),
+                'feed_mm_since_reset': float(
+                    ch.state.get('feed_mm', 0.0) - ch._feed_mm_at_reset),
+                'stall_count': int(ch._lifetime_stall_count),
+                'stall_min_rate_mms': float(
+                    ch.min_commanded_mm / ch.stall_timeout_s),
+                'seconds_since_movement': float(
+                    eventtime - ch._last_movement_time)
+                    if ch._last_movement_time is not None else 0.0,
+                'commanded_since_movement': float(
+                    ch._commanded_since_movement),
+                'encoder_fault': bool(ch._mag_faulted),
+                'unit': ch.unit,
+                'index': int(ch.index),
             }
+            for ch_id, ch in self._channels.items()
+        }
+
+
+# ---------------------------------------------------------------------------
+# BmcuRegistry -- one per printer; owns the feeder-wide gcode commands
+# ---------------------------------------------------------------------------
+
+class BmcuRegistry:
+    """Shared by every [bmcu_feeder] / [bmcu_feeder NAME] section.
+
+    Klipper rejects registering the same gcode command twice, so the
+    feeder-wide commands are registered exactly once here and routed:
+    CHANNEL=N goes to whichever unit owns global channel N; commands
+    without CHANNEL apply to every unit (or to UNIT=name when given).
+
+    Exposed to Moonraker as printer.bmcu with every unit's channels merged.
+    """
+
+    OBJECT_NAME = 'bmcu'
+
+    @classmethod
+    def get(cls, printer):
+        try:
+            return printer.lookup_object(cls.OBJECT_NAME)
+        except Exception:
+            reg = cls(printer)
+            printer.add_object(cls.OBJECT_NAME, reg)
+            return reg
+
+    def __init__(self, printer):
+        self.printer = printer
+        self.gcode = printer.lookup_object('gcode')
+        self.feeders = []
+        self._register_commands()
+        printer.register_event_handler("klippy:connect", self._handle_connect)
+
+    def add_feeder(self, feeder):
+        for other in self.feeders:
+            if other.unit == feeder.unit:
+                raise self.printer.config_error(
+                    "BMCU: unit %s defined twice" % feeder._unit_label())
+        self.feeders.append(feeder)
+
+    def _handle_connect(self):
+        # Verify every channel's `unit` names a defined feeder.
+        if not self.feeders:
+            return
+        units = set(f.unit for f in self.feeders)
+        for ch_id, ch in self.feeders[0]._discover_channels().items():
+            if getattr(ch, 'unit', None) not in units:
+                raise self.printer.config_error(
+                    "BMCU: [bmcu_channel %d] has unit: %s but no "
+                    "[bmcu_feeder %s] section exists" % (ch_id, ch.unit, ch.unit))
+
+    def _register_commands(self):
+        reg = self.gcode.register_command
+        reg('BMCU_RUN', self._route('_cmd_run'),
+            desc="Run BMCU feeder motor: BMCU_RUN CHANNEL=0")
+        reg('BMCU_STOP', self._route('_cmd_stop'),
+            desc="Stop BMCU feeder motor: BMCU_STOP CHANNEL=0")
+        reg('BMCU_SPEED', self._route('_cmd_speed'),
+            desc="Set BMCU motor speed: BMCU_SPEED CHANNEL=0 SPEED=75")
+        reg('BMCU_DIR', self._route('_cmd_dir'),
+            desc="Set BMCU motor direction: BMCU_DIR CHANNEL=0 DIR=FWD")
+        reg('BMCU_RESET_FEED', self._cmd_reset_feed,
+            desc="Reset BMCU feed distance counter: BMCU_RESET_FEED [CHANNEL=0]")
+        reg('BMCU_STATUS', self._cmd_status,
+            desc="Print per-channel BMCU status table")
+        reg('BMCU_ENABLE', self._per_unit('_cmd_enable'),
+            desc="Send ENABLE to BMCU firmware (init hardware) [UNIT=name]")
+        reg('BMCU_DISCONNECT', self._per_unit('_cmd_disconnect'),
+            desc="Disconnect BMCU serial port (for flashing) [UNIT=name]")
+        reg('BMCU_CONNECT', self._per_unit('_cmd_connect'),
+            desc="Reconnect BMCU serial port after flashing [UNIT=name]")
+
+    def owner(self, ch_id):
+        for f in self.feeders:
+            if ch_id in f._channels:
+                return f
+        return None
+
+    def _route(self, method):
+        def handler(gcmd):
+            ch_id = gcmd.get_int('CHANNEL', minval=0)
+            feeder = self.owner(ch_id)
+            if feeder is None:
+                gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
+                return
+            if feeder._serial is None:
+                raise gcmd.error("BMCU unit %s is disconnected" %
+                                 feeder._unit_label())
+            getattr(feeder, method)(gcmd)
+        return handler
+
+    def _select_units(self, gcmd):
+        unit = gcmd.get('UNIT', None)
+        if unit is None:
+            return list(self.feeders)
+        if unit.lower() == 'default':
+            unit = None
+        sel = [f for f in self.feeders if f.unit == unit]
+        if not sel:
+            raise gcmd.error("BMCU: unknown UNIT=%s" % unit)
+        return sel
+
+    def _per_unit(self, method):
+        def handler(gcmd):
+            for f in self._select_units(gcmd):
+                getattr(f, method)(gcmd)
+        return handler
+
+    def _cmd_reset_feed(self, gcmd):
+        ch_id = gcmd.get_int('CHANNEL', default=None, minval=0)
+        if ch_id is not None:
+            feeder = self.owner(ch_id)
+            if feeder is None:
+                gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
+                return
+            feeder._cmd_reset_feed(gcmd)
+            return
+        for f in self.feeders:
+            f._cmd_reset_feed(gcmd)
+
+    def _cmd_status(self, gcmd):
+        out = []
+        for f in self._select_units(gcmd):
+            out.extend(f._status_lines())
+        gcmd.respond_info('\n'.join(out))
+
+    def get_status(self, eventtime):
+        channels = {}
+        for f in self.feeders:
+            channels.update(f._channel_status(eventtime))
+        return {
+            'units': [f.unit if f.unit is not None else 'default'
+                      for f in self.feeders],
+            'channels': channels,
         }
 
 
@@ -863,7 +1030,15 @@ class BmcuFeeder:
 # ---------------------------------------------------------------------------
 
 def load_config(config):
+    """[bmcu_feeder] -- the default (unnamed) unit."""
     return BmcuFeeder(config)
 
 def load_config_prefix(config):
+    """[bmcu_feeder NAME] -- an additional named unit.
+
+    [bmcu_channel N] is handled by bmcu_channel.py; the BmcuChannel branch
+    is kept for configs/tests that route channel sections here directly.
+    """
+    if config.get_name().split()[0] == 'bmcu_feeder':
+        return BmcuFeeder(config)
     return BmcuChannel(config)

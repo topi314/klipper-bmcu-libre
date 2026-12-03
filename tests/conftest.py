@@ -221,6 +221,13 @@ class MockPrinter:
             raise KeyError("Unknown object: %s" % name)
         return self._objects[name]
 
+    def lookup_objects(self, module=None):
+        if module is None:
+            return list(self._objects.items())
+        prefix = module + ' '
+        return [(n, o) for n, o in self._objects.items()
+                if n == module or n.startswith(prefix)]
+
     def load_object(self, config, name):
         if name not in self._objects:
             raise KeyError("Unknown object: %s" % name)

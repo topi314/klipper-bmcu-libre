@@ -103,14 +103,14 @@ A non-`ok` magnet status (`low`, `high`, `offline`, or any value other than `ok`
 
 | Command | Description |
 |---------|-------------|
-| `BMCU_STATUS` | Print per-channel status table |
-| `BMCU_RUN CHANNEL=N` | Start motor on channel N (0–3) |
-| `BMCU_STOP CHANNEL=N` | Stop motor on channel N (0–3) |
+| `BMCU_STATUS [UNIT=name]` | Print per-channel status table (all units, or one) |
+| `BMCU_RUN CHANNEL=N` | Start motor on channel N |
+| `BMCU_STOP CHANNEL=N` | Stop motor on channel N |
 | `BMCU_SPEED CHANNEL=N SPEED=S` | Set motor speed (0–100) on channel N |
 | `BMCU_DIR CHANNEL=N DIR=FWD\|REV` | Set motor direction on channel N |
-| `BMCU_ENABLE` | Send ENABLE to firmware (init hardware) |
-| `BMCU_DISCONNECT` | Disable firmware and release serial port for flashing |
-| `BMCU_CONNECT` | Reconnect serial port after flashing |
+| `BMCU_ENABLE [UNIT=name]` | Send ENABLE to firmware (init hardware) |
+| `BMCU_DISCONNECT [UNIT=name]` | Disable firmware and release serial port for flashing |
+| `BMCU_CONNECT [UNIT=name]` | Reconnect serial port after flashing |
 | `BMCU_RESET_FEED` | Reset feed distance counter and the activity tracker (all channels or `CHANNEL=N`). Call this from `PRINT_START` so the opening purge starts from a clean slate |
 | `SET_BMCU_SENSOR CHANNEL=N ENABLE=0\|1` | Disable/enable runout detection for channel N |
 
@@ -131,6 +131,43 @@ Status objects are available at `printer.bmcu_feeder.channels.N`:
 | `seconds_since_movement` | float | Time since the encoder last showed confirmed movement |
 | `commanded_since_movement` | float | Forward mm commanded since the last confirmed movement |
 | `encoder_fault` | bool | True while the magnet status is faulted and stall evaluation is suspended |
+| `unit` | str | Owning unit name (`null` for the default `[bmcu_feeder]`) |
+| `index` | int | Physical connector (0–3) on that unit |
+
+With several units each one is also exposed as `printer["bmcu_feeder NAME"]`, and `printer.bmcu.channels` merges every unit's channels into one dict keyed by global channel id.
+
+### Multiple BMCU units
+
+Several BMCUs can run on one printer. Name each extra unit with `[bmcu_feeder NAME]`; the unnamed `[bmcu_feeder]` stays valid as the default unit, so existing single-unit configs need no changes.
+
+Channel section numbers (`[bmcu_channel N]`) are **global** ids, unique across all units — they are what `CHANNEL=N` in every command refers to. Two extra options tie a channel to hardware:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `unit` | default unit | Name of the `[bmcu_feeder NAME]` this channel belongs to |
+| `index` | `N` | Physical connector (0–3) on that unit. Required when `N` > 3 |
+
+```ini
+[bmcu_feeder a]
+serial: /dev/serial/by-path/...-usb-0:1:1.0-port0
+
+[bmcu_feeder b]
+serial: /dev/serial/by-path/...-usb-0:2:1.0-port0
+
+[bmcu_channel 0]
+unit: a
+index: 0
+extruder: extruder
+
+# ... channels 1-3 on unit a ...
+
+[bmcu_channel 4]
+unit: b
+index: 0
+extruder: extruder4
+```
+
+`BMCU_RUN CHANNEL=4` then runs connector 0 of unit `b`. Commands without `CHANNEL` (`BMCU_STATUS`, `BMCU_RESET_FEED`, `BMCU_ENABLE`, `BMCU_CONNECT`, `BMCU_DISCONNECT`) act on every unit unless `UNIT=name` is given (`UNIT=default` selects the unnamed unit). All BMCUs share the CH340 VID:PID, so each `serial` must be a `/dev/serial/by-path/` entry for a fixed USB port. See `config/bmcu_multi_unit.cfg`.
 
 ---
 
