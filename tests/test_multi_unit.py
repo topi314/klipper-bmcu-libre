@@ -173,3 +173,20 @@ class TestMultiUnit:
         assert s._written == b"RUN 2\n"
         st = f.get_status(0.)
         assert set(st['channels']) == {'0', '2'}
+
+
+class TestSetSensorQuiet:
+
+    def test_quiet_suppresses_confirmation(self):
+        ch = BmcuChannel(_cfg(MockPrinter(), 'bmcu_channel 0', {}))
+        gcmd = MockGcmd({'ENABLE': 0, 'QUIET': 1})
+        ch.cmd_set_sensor(gcmd)
+        assert ch.sensor_enabled is False
+        assert gcmd._responses == []
+
+    def test_default_still_confirms(self):
+        ch = BmcuChannel(_cfg(MockPrinter(), 'bmcu_channel 0', {}))
+        gcmd = MockGcmd({'ENABLE': 1})
+        ch.cmd_set_sensor(gcmd)
+        assert ch.sensor_enabled is True
+        assert "enabled" in gcmd._responses[0]

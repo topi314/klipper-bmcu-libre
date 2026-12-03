@@ -253,9 +253,15 @@ class BmcuChannel:
         }
 
     def cmd_set_sensor(self, gcmd):
-        """GCode handler for SET_BMCU_SENSOR CHANNEL=N ENABLE=0|1."""
+        """GCode handler for SET_BMCU_SENSOR CHANNEL=N ENABLE=0|1 [QUIET=1].
+
+        QUIET=1 suppresses the console confirmation, for macros that toggle
+        every channel on each tool change.
+        """
         enable = gcmd.get_int('ENABLE', minval=0, maxval=1)
         self.sensor_enabled = bool(enable)
+        if gcmd.get_int('QUIET', 0, minval=0, maxval=1):
+            return
         gcmd.respond_info("BMCU channel %d sensor %s" %
                          (self.channel_id,
                           "enabled" if self.sensor_enabled else "disabled"))

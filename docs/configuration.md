@@ -112,7 +112,7 @@ A non-`ok` magnet status (`low`, `high`, `offline`, or any value other than `ok`
 | `BMCU_DISCONNECT [UNIT=name]` | Disable firmware and release serial port for flashing |
 | `BMCU_CONNECT [UNIT=name]` | Reconnect serial port after flashing |
 | `BMCU_RESET_FEED` | Reset feed distance counter and the activity tracker (all channels or `CHANNEL=N`). Call this from `PRINT_START` so the opening purge starts from a clean slate |
-| `SET_BMCU_SENSOR CHANNEL=N ENABLE=0\|1` | Disable/enable runout detection for channel N |
+| `SET_BMCU_SENSOR CHANNEL=N ENABLE=0\|1 [QUIET=1]` | Disable/enable runout detection for channel N; `QUIET=1` skips the console confirmation |
 
 ### Moonraker objects
 
