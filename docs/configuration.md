@@ -128,6 +128,7 @@ Status objects are available at `printer.bmcu_feeder.channels.N`:
 | `motor_running` | bool | Feed assist or raw drive commanded on this channel |
 | `motor_driving` | bool | Motor actually powered right now (newer firmware) |
 | `buffer_pct` | int | Buffer slider position, 0–100 %, 50 = neutral (newer firmware; `null` otherwise) |
+| `assist_latched` | bool | Feed assist stopped by the firmware's jam latch (buffer below 40 %, or 20 s of full push without recovery); the next `BMCU_RUN` clears it |
 | `mag_status` | str | Raw magnet status reported by firmware (`ok`/`low`/`high`/`offline`/`unknown`) |
 | `sensor_enabled` | bool | Whether `SET_BMCU_SENSOR` has this channel's sensor enabled |
 | `stall_min_rate_mms` | float | Implied minimum sustained extrusion rate (`min_commanded_mm / stall_timeout_s`) the detector can catch |

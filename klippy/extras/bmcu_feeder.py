@@ -20,7 +20,7 @@ import time as _time
 
 _STATUS_FIELD_RE = re.compile(
     r'ch=(\d) ins=(\d) fil=(\d) mot=(\d) spd=(\d+) dir=(\w+) mm=(-?[\d.]+) mag=(\w+)'
-    r'(?: buf=(\d+))?(?: drv=(\d))?')
+    r'(?: buf=(\d+))?(?: drv=(\d))?(?: lat=(\d))?')
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +253,7 @@ class BmcuChannel:
             'mag_status': 'unknown',
             'buffer_pct': None,
             'motor_driving': False,
+            'assist_latched': False,
         }
 
     def cmd_set_sensor(self, gcmd):
@@ -564,7 +565,8 @@ class BmcuFeeder:
             lines.append("%-4d %-8s %-7s %-6d %-5s %-9.1f %-8s %-6s" % (
                 ch_id,
                 "present" if s.get('filament_present') else "absent",
-                "running" if s.get('motor_running') else "stopped",
+                ("latched" if s.get('assist_latched') else
+                 "running" if s.get('motor_running') else "stopped"),
                 s.get('speed', 0),
                 s.get('direction', 'FWD'),
                 s.get('feed_mm', 0.0),
@@ -605,6 +607,7 @@ class BmcuFeeder:
                 # neutral) and whether the motor is actually being driven.
                 'buffer_pct':       int(m.group(9)) if m.group(9) else None,
                 'motor_driving':    m.group(10) == '1',
+                'assist_latched':   m.group(11) == '1',
             })
             if not ch._feed_mm_initialized:
                 ch._feed_mm_at_reset = ch.state['feed_mm']
@@ -906,6 +909,7 @@ class BmcuFeeder:
                 'encoder_fault': bool(ch._mag_faulted),
                 'buffer_pct': ch.state.get('buffer_pct'),
                 'motor_driving': bool(ch.state.get('motor_driving', False)),
+                'assist_latched': bool(ch.state.get('assist_latched', False)),
                 'unit': ch.unit,
                 'index': int(ch.index),
             }

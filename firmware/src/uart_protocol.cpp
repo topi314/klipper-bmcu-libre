@@ -213,7 +213,7 @@ static bool channel_commanded(int ch) {
 static void send_status_response(void) {
     /* Sensors are updated by Motion_control_run() in the main loop.
        Feed distance is accumulated every tick in uart_protocol_tick(). */
-    char buf[320];
+    char buf[384];
     int  pos = 0;
 
     pos += snprintf(buf + pos, (int)sizeof(buf) - pos, "STATUS ok");
@@ -230,7 +230,7 @@ static void send_status_response(void) {
         int32_t mm_frac  = (mm10 < 0 ? -mm10 : mm10) % 10;
 
         pos += snprintf(buf + pos, (int)sizeof(buf) - pos,
-            " ch=%d ins=%d fil=%d mot=%d spd=%d dir=%s mm=%ld.%ld mag=%s buf=%d drv=%d",
+            " ch=%d ins=%d fil=%d mot=%d spd=%d dir=%s mm=%ld.%ld mag=%s buf=%d drv=%d lat=%d",
             ch,
             filament_channel_inserted[ch] ? 1 : 0,
             (int)MC_ONLINE_key_stu[ch],
@@ -240,7 +240,8 @@ static void send_status_response(void) {
             (long)mm_whole, (long)mm_frac,
             mag,
             (int)(MC_libre_pull_pct((uint8_t)ch) + 0.5f),
-            motor_is_active(ch) ? 1 : 0
+            motor_is_active(ch) ? 1 : 0,
+            MC_libre_latched((uint8_t)ch) ? 1 : 0
         );
     }
 
