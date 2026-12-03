@@ -10,6 +10,8 @@
  *   STOP <ch>  leave assist/raw mode on <ch>.
  *   RAW <ch>   fixed PWM from SPEED/DIR, bypassing the state machine (for
  *              bench tests: direction, wiring). STOP ends it.
+ *   CALIBRATE  interactive buffer-slider sweep (LED-guided), stored in flash.
+ *              ENABLE only loads a stored calibration and reports cal=0/1.
  *
  * Writing the PWM directly, as earlier versions did, is overwritten by the
  * state machine within one loop pass as soon as filament is present.
@@ -51,6 +53,7 @@ extern WS2812_class RGBOUT[4];
 /* ---------- hardware enable state ---------- */
 
 static bool hw_enabled = false;
+static bool cal_loaded = false;
 
 /* ---------- LED status helpers ---------- */
 
@@ -463,11 +466,11 @@ static void cmd_enable(const char *args) {
     ADC_DMA_wait_full();
     IWDG->CTLR = 0xAAAA;
 
-    /* Buffer slider calibration: load from flash, or measure the rest
-       position on first boot (sliders must not be touched). The stock
-       firmware does this at boot; without it the feed-assist loop works
-       from a default centre and pushes/pulls at rest. */
-    MC_PULL_calibration_boot();
+    /* Buffer slider calibration: load it from flash if stored. The stock
+       boot routine would otherwise start the interactive sweep, which waits
+       for the user for minutes and blocks this handshake; that runs only on
+       an explicit CALIBRATE. */
+    cal_loaded = MC_PULL_calibration_load();
     IWDG->CTLR = 0xAAAA;
 
     /* Init motors and AS5600 sensors. Learns each motor's direction on
@@ -495,7 +498,7 @@ static void cmd_enable(const char *args) {
     /* Report sensor status */
     char buf[128];
     snprintf(buf, sizeof(buf),
-        "ENABLE ok fil=%d%d%d%d mag=%s/%s/%s/%s\n",
+        "ENABLE ok fil=%d%d%d%d mag=%s/%s/%s/%s cal=%d\n",
         filament_channel_inserted[0] ? 1 : 0,
         filament_channel_inserted[1] ? 1 : 0,
         filament_channel_inserted[2] ? 1 : 0,
@@ -503,8 +506,32 @@ static void cmd_enable(const char *args) {
         mag_status_str((int)MC_AS5600.magnet_stu[0]),
         mag_status_str((int)MC_AS5600.magnet_stu[1]),
         mag_status_str((int)MC_AS5600.magnet_stu[2]),
-        mag_status_str((int)MC_AS5600.magnet_stu[3]));
+        mag_status_str((int)MC_AS5600.magnet_stu[3]),
+        cal_loaded ? 1 : 0);
     usart2_send_string(buf);
+}
+
+/* ---------- CALIBRATE command ---------- */
+
+/* Upstream's interactive slider calibration. Per channel with a buffer
+   board: the LED blinks blue -> push the slider to one end and let it
+   spring back; it blinks red -> push it to the other end and release.
+   Untouched channels time out after 30 s each. Blocks the UART meanwhile.
+   Wipes the NVM page first (the motor direction is relearned on the next
+   ENABLE). */
+static void cmd_calibrate(void) {
+    MC_libre_set_assist(0xFF);
+    for (int ch = 0; ch < 4; ch++) {
+        MC_libre_set_raw((uint8_t)ch, false, 0);
+        Motion_control_set_PWM((uint8_t)ch, 0);
+        motor_speed[ch] = 0;
+    }
+    IWDG->CTLR = 0xAAAA;
+    MC_PULL_calibration_clear();
+    MC_PULL_calibration_boot();
+    IWDG->CTLR = 0xAAAA;
+    cal_loaded = MC_PULL_calibration_load();
+    usart2_send_string(cal_loaded ? "CALIBRATE ok\n" : "CALIBRATE failed\n");
 }
 
 /* ---------- DISABLE command ---------- */
@@ -539,6 +566,9 @@ static void dispatch_command(const char *line) {
         cmd_disable(line + 7);
     } else if (strncmp(line, "STATUS", 6) == 0) {
         send_status_response();
+    } else if (strncmp(line, "CALIBRATE", 9) == 0) {
+        if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
+        cmd_calibrate();
     } else if (strncmp(line, "RUN ", 4) == 0) {
         if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
         cmd_run(line + 4);

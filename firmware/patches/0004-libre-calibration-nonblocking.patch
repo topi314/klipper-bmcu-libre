@@ -1,0 +1,88 @@
+--- a/src/MC_PULL_calibration.cpp	2026-12-03 21:56:15.176203072 +0100
++++ b/src/MC_PULL_calibration.cpp	2026-12-03 21:56:15.193435245 +0100
+@@ -7,6 +7,15 @@
+ #include "app_api.h"
+ #include <math.h>
+ 
++#ifdef UART_PROTOCOL_ENABLED
++#include "ch32v20x_iwdg.h"
++/* The interactive sweep waits up to 30 s per slider; keep the ~8 s
++   watchdog fed so it cannot reset the MCU mid-calibration. */
++#define CAL_WDT_FEED() (IWDG->CTLR = 0xAAAA)
++#else
++#define CAL_WDT_FEED() ((void)0)
++#endif
++
+ extern void RGB_update();
+ 
+ static inline float adc_pull_raw_ch(int ch, const float *v8)
+@@ -173,7 +182,7 @@
+             }
+         }
+ 
+-        delay(15);
++        delay(15); CAL_WDT_FEED();
+     }
+ 
+     out_best_norm = center_v;
+@@ -254,7 +263,7 @@
+             }
+         }
+ 
+-        delay(15);
++        delay(15); CAL_WDT_FEED();
+     }
+ 
+     out_best_norm = center_v;
+@@ -334,7 +343,7 @@
+         for (int ch = 0; ch < 4; ch++)
+             MC_PULL_ONLINE_RGB_set(ch, on ? 0x10 : 0, on ? 0x10 : 0, 0x00);
+         RGB_update();
+-        delay(15);
++        delay(15); CAL_WDT_FEED();
+     }
+ 
+     float center_raw[4] = {1.65f, 1.65f, 1.65f, 1.65f};
+@@ -409,4 +418,27 @@
+     else    blink_all(0x10, 0x00, 0x00, 2, 260, 260);
+ 
+     delay(200);
+-}
+\ No newline at end of file
++}
++
++#ifdef UART_PROTOCOL_ENABLED
++/* Non-blocking variant for the UART ENABLE handshake: apply the stored
++   slider calibration if there is one, never start the interactive sweep.
++   Returns false when nothing is stored (run CALIBRATE once). */
++bool MC_PULL_calibration_load()
++{
++    for (int i = 0; i < 6; i++) { ADC_DMA_poll(); delay(20); }
++    MC_PULL_detect_channels_inserted();
++
++    float offs[4], vmin[4], vmax[4];
++    int8_t pol[4];
++    if (!Flash_MC_PULL_cal_read(offs, vmin, vmax, pol)) return false;
++    for (int ch = 0; ch < 4; ch++)
++    {
++        MC_PULL_V_OFFSET[ch] = offs[ch];
++        MC_PULL_V_MIN[ch]    = vmin[ch];
++        MC_PULL_V_MAX[ch]    = vmax[ch];
++        MC_PULL_POLARITY[ch] = (pol[ch] < 0) ? -1 : 1;
++    }
++    return true;
++}
++#endif
+--- a/src/MC_PULL_calibration.h	2026-12-03 21:56:15.176582851 +0100
++++ b/src/MC_PULL_calibration.h	2026-12-03 21:56:15.193516561 +0100
+@@ -1,4 +1,8 @@
+ #pragma once
+ 
+ void MC_PULL_calibration_boot();
+-void MC_PULL_calibration_clear();
+\ No newline at end of file
++void MC_PULL_calibration_clear();
++
++#ifdef UART_PROTOCOL_ENABLED
++bool MC_PULL_calibration_load();
++#endif
