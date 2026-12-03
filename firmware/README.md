@@ -61,3 +61,13 @@ See [../docs/flashing.md](../docs/flashing.md) for flashing the result.
 3. Update `PINNED_SHA` in `build.sh` and the version above.
 4. Retest on hardware — upstream changes motion control and flash layout
    between releases.
+
+## Feed assist (patch 0003)
+
+`RUN <ch>` makes `<ch>` the channel in use, the same as the printer bus does when a filament is selected. The upstream motion state machine then runs its pressure-controlled feed assist on it: the motor feeds as fast as the toolhead pulls on the buffer. The state machine owns the PWM of every channel that has filament, so writing the PWM directly (as earlier versions of `RUN` did) is overwritten within one loop pass.
+
+- `RAW <ch>` drives a fixed PWM from `SPEED`/`DIR`, bypassing the state machine, for bench tests. `STOP <ch>` ends assist or raw drive.
+- `STATUS` adds `buf=` (buffer slider 0-100 %, 50 = neutral) and `drv=` (motor powered) per channel.
+- The buffer gestures (pull-and-release auto-unload, empty pull-out, hold-to-recalibrate) are off in this build: a toolhead retraction can mimic the auto-unload gesture mid-print.
+- `ENABLE` now loads the buffer calibration, or measures the slider rest positions on the first boot after a full flash erase. Don't touch the sliders while Klipper connects for the first time.
+- On the first `ENABLE` with 24V present, each motor runs briefly so the firmware learns its direction, then saves it.

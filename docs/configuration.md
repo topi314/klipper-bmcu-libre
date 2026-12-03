@@ -104,10 +104,11 @@ A non-`ok` magnet status (`low`, `high`, `offline`, or any value other than `ok`
 | Command | Description |
 |---------|-------------|
 | `BMCU_STATUS [UNIT=name]` | Print per-channel status table (all units, or one) |
-| `BMCU_RUN CHANNEL=N` | Start motor on channel N |
-| `BMCU_STOP CHANNEL=N` | Stop motor on channel N |
-| `BMCU_SPEED CHANNEL=N SPEED=S` | Set motor speed (0–100) on channel N |
-| `BMCU_DIR CHANNEL=N DIR=FWD\|REV` | Set motor direction on channel N |
+| `BMCU_RUN CHANNEL=N` | Start feed assist on channel N: the firmware's pressure loop feeds as fast as the toolhead pulls on the buffer. One channel per unit at a time |
+| `BMCU_STOP CHANNEL=N` | Stop feed assist or raw drive on channel N |
+| `BMCU_RAW CHANNEL=N` | Drive channel N at a fixed `BMCU_SPEED`/`BMCU_DIR`, bypassing feed assist (bench tests such as checking direction). `BMCU_STOP` ends it |
+| `BMCU_SPEED CHANNEL=N SPEED=S` | Set raw-drive speed (0–100) on channel N; feed assist ignores it |
+| `BMCU_DIR CHANNEL=N DIR=FWD\|REV` | Set raw-drive direction on channel N; feed assist learns direction itself |
 | `BMCU_ENABLE [UNIT=name]` | Send ENABLE to firmware (init hardware) |
 | `BMCU_DISCONNECT [UNIT=name]` | Disable firmware and release serial port for flashing |
 | `BMCU_CONNECT [UNIT=name]` | Reconnect serial port after flashing |
@@ -124,7 +125,9 @@ Status objects are available at `printer.bmcu_feeder.channels.N`:
 | `feed_mm_since_reset` | float | Distance since the last `BMCU_RESET_FEED` |
 | `stall_count` | int | Cumulative stall events since the last reset |
 | `filament_present` | bool | Filament sensor state |
-| `motor_running` | bool | Motor running state |
+| `motor_running` | bool | Feed assist or raw drive commanded on this channel |
+| `motor_driving` | bool | Motor actually powered right now (newer firmware) |
+| `buffer_pct` | int | Buffer slider position, 0–100 %, 50 = neutral (newer firmware; `null` otherwise) |
 | `mag_status` | str | Raw magnet status reported by firmware (`ok`/`low`/`high`/`offline`/`unknown`) |
 | `sensor_enabled` | bool | Whether `SET_BMCU_SENSOR` has this channel's sensor enabled |
 | `stall_min_rate_mms` | float | Implied minimum sustained extrusion rate (`min_commanded_mm / stall_timeout_s`) the detector can catch |

@@ -190,3 +190,39 @@ class TestSetSensorQuiet:
         ch.cmd_set_sensor(gcmd)
         assert ch.sensor_enabled is True
         assert "enabled" in gcmd._responses[0]
+
+
+class TestFeedAssistFirmwareFields:
+
+    def test_buffer_and_drive_fields_parsed(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        for cb in printer._event_handlers.get('klippy:ready', []):
+            cb()
+        fs['a']._dispatch_status_line(
+            "STATUS ok ch=0 ins=1 fil=1 mot=1 spd=0 dir=FWD mm=3.2 mag=low "
+            "buf=63 drv=1 ch=1 ins=1 fil=1 mot=0 spd=0 dir=FWD mm=0.0 "
+            "mag=ok buf=50 drv=0")
+        st = printer.lookup_object('bmcu').get_status(0.)['channels']
+        assert st['0']['buffer_pct'] == 63
+        assert st['0']['motor_driving'] is True
+        assert st['0']['motor_running'] is True
+        assert st['1']['buffer_pct'] == 50
+        assert st['1']['motor_driving'] is False
+
+    def test_old_firmware_line_still_parses(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        fs['a']._dispatch_status_line(
+            "STATUS ok ch=0 ins=1 fil=1 mot=0 spd=0 dir=FWD mm=1.0 mag=ok")
+        st = printer.lookup_object('bmcu').get_status(0.)['channels']
+        assert st['0']['buffer_pct'] is None
+        assert st['0']['filament_present'] is True
+
+    def test_raw_routes_with_physical_index(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        sb = _serial_of(fs['b'])
+        sb._written = b""
+        printer.lookup_object('gcode')._commands['BMCU_RAW'](MockGcmd({'CHANNEL': 5}))
+        assert sb._written == b"RAW 1\n"

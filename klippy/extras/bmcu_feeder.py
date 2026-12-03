@@ -19,7 +19,8 @@ import time as _time
 # ---------------------------------------------------------------------------
 
 _STATUS_FIELD_RE = re.compile(
-    r'ch=(\d) ins=(\d) fil=(\d) mot=(\d) spd=(\d+) dir=(\w+) mm=(-?[\d.]+) mag=(\w+)')
+    r'ch=(\d) ins=(\d) fil=(\d) mot=(\d) spd=(\d+) dir=(\w+) mm=(-?[\d.]+) mag=(\w+)'
+    r'(?: buf=(\d+))?(?: drv=(\d))?')
 
 logger = logging.getLogger(__name__)
 
@@ -250,6 +251,8 @@ class BmcuChannel:
             'direction': 'FWD',
             'feed_mm': 0.0,
             'mag_status': 'unknown',
+            'buffer_pct': None,
+            'motor_driving': False,
         }
 
     def cmd_set_sensor(self, gcmd):
@@ -489,6 +492,13 @@ class BmcuFeeder:
             return
         self._serial.send("RUN %d\n" % self._channels[ch_id].index)
 
+    def _cmd_raw(self, gcmd):
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
+        if ch_id not in self._channels:
+            gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
+            return
+        self._serial.send("RAW %d\n" % self._channels[ch_id].index)
+
     def _cmd_stop(self, gcmd):
         ch_id = gcmd.get_int('CHANNEL', minval=0)
         if ch_id not in self._channels:
@@ -544,12 +554,14 @@ class BmcuFeeder:
         else:
             lines = ["BMCU Status (unit %s%s):" % (
                 self.unit, "" if self._serial is not None else ", disconnected")]
-        lines.append("%-4s %-8s %-7s %-6s %-5s %-9s %-8s" %
-                     ("CH", "Filament", "Motor", "Speed", "Dir", "Feed(mm)", "Magnet"))
-        lines.append("-" * 55)
+        lines.append("%-4s %-8s %-7s %-6s %-5s %-9s %-8s %-6s" %
+                     ("CH", "Filament", "Motor", "Speed", "Dir", "Feed(mm)",
+                      "Magnet", "Buffer"))
+        lines.append("-" * 62)
         for ch_id in sorted(self._channels.keys()):
             s = self._channels[ch_id].state
-            lines.append("%-4d %-8s %-7s %-6d %-5s %-9.1f %-8s" % (
+            buf = s.get('buffer_pct')
+            lines.append("%-4d %-8s %-7s %-6d %-5s %-9.1f %-8s %-6s" % (
                 ch_id,
                 "present" if s.get('filament_present') else "absent",
                 "running" if s.get('motor_running') else "stopped",
@@ -557,6 +569,7 @@ class BmcuFeeder:
                 s.get('direction', 'FWD'),
                 s.get('feed_mm', 0.0),
                 s.get('mag_status', '?'),
+                "%d%%" % buf if buf is not None else "-",
             ))
         return lines
 
@@ -588,6 +601,10 @@ class BmcuFeeder:
                 'direction':        m.group(6),
                 'feed_mm':          float(m.group(7)),
                 'mag_status':       m.group(8),
+                # Newer firmware: buffer slider position (0-100, 50 =
+                # neutral) and whether the motor is actually being driven.
+                'buffer_pct':       int(m.group(9)) if m.group(9) else None,
+                'motor_driving':    m.group(10) == '1',
             })
             if not ch._feed_mm_initialized:
                 ch._feed_mm_at_reset = ch.state['feed_mm']
@@ -887,6 +904,8 @@ class BmcuFeeder:
                 'commanded_since_movement': float(
                     ch._commanded_since_movement),
                 'encoder_fault': bool(ch._mag_faulted),
+                'buffer_pct': ch.state.get('buffer_pct'),
+                'motor_driving': bool(ch.state.get('motor_driving', False)),
                 'unit': ch.unit,
                 'index': int(ch.index),
             }
@@ -948,7 +967,10 @@ class BmcuRegistry:
     def _register_commands(self):
         reg = self.gcode.register_command
         reg('BMCU_RUN', self._route('_cmd_run'),
-            desc="Run BMCU feeder motor: BMCU_RUN CHANNEL=0")
+            desc="Start BMCU feed assist on a channel: BMCU_RUN CHANNEL=0")
+        reg('BMCU_RAW', self._route('_cmd_raw'),
+            desc="Drive BMCU motor at fixed BMCU_SPEED/BMCU_DIR, bypassing"
+                 " feed assist (bench tests): BMCU_RAW CHANNEL=0")
         reg('BMCU_STOP', self._route('_cmd_stop'),
             desc="Stop BMCU feeder motor: BMCU_STOP CHANNEL=0")
         reg('BMCU_SPEED', self._route('_cmd_speed'),

@@ -1,10 +1,18 @@
 /*
  * uart_protocol.c — 8N1 ASCII command/response protocol on USART1 (PA9/PA10 → CH340 USB-C)
  *
- * Decision: Motor RUN/STOP use Motion_control_set_PWM(ch, pwm) directly.
- * ams_state_set_loaded/unloaded are simple state-save helpers (persist to flash
- * which channel was "loaded" across resets). They do NOT start the motor.
- * Direct PWM is the correct path for Klipper-driven motor control.
+ * Motor control goes through the upstream motion state machine, which runs
+ * every main-loop pass and owns the PWM of every channel that has filament:
+ *
+ *   RUN <ch>   make <ch> the channel in use: the firmware's own pressure-
+ *              controlled feed assist (on_use) feeds as fast as the toolhead
+ *              pulls on the buffer. One channel per unit at a time.
+ *   STOP <ch>  leave assist/raw mode on <ch>.
+ *   RAW <ch>   fixed PWM from SPEED/DIR, bypassing the state machine (for
+ *              bench tests: direction, wiring). STOP ends it.
+ *
+ * Writing the PWM directly, as earlier versions did, is overwritten by the
+ * state machine within one loop pass as soon as filament is present.
  *
  * PWM range: 0-999 (timer period=999). 1% speed = 9.99 ≈ 10 PWM counts.
  * Positive PWM = forward, negative PWM = reverse, 0 = coast/stop.
@@ -21,6 +29,7 @@
 #include "Motion_control.h"
 #include "many_soft_AS5600.h"
 #include "ADC_DMA.h"
+#include "MC_PULL_calibration.h"
 #include "hal/time_hw.h"
 #include <string.h>
 #include <stdio.h>
@@ -57,7 +66,6 @@ static bool     led_flash_on[4] = {false, false, false, false};
 
 /* ---------- module-level motor state ---------- */
 
-static bool motor_running[4] = {false, false, false, false};
 static int  motor_speed[4]   = {0, 0, 0, 0};
 static int  motor_dir[4]     = {1, 1, 1, 1};  /* +1=FWD, -1=REV */
 
@@ -192,10 +200,17 @@ static int pct_to_pwm(int pct) {
 
 /* ---------- STATUS response ---------- */
 
+static bool motor_is_active(int ch);
+
+/* Klipper-commanded feeding: assist (in use) or raw drive. */
+static bool channel_commanded(int ch) {
+    return (MC_libre_get_assist() == (uint8_t)ch) || MC_libre_get_raw((uint8_t)ch);
+}
+
 static void send_status_response(void) {
     /* Sensors are updated by Motion_control_run() in the main loop.
        Feed distance is accumulated every tick in uart_protocol_tick(). */
-    char buf[256];
+    char buf[320];
     int  pos = 0;
 
     pos += snprintf(buf + pos, (int)sizeof(buf) - pos, "STATUS ok");
@@ -212,15 +227,17 @@ static void send_status_response(void) {
         int32_t mm_frac  = (mm10 < 0 ? -mm10 : mm10) % 10;
 
         pos += snprintf(buf + pos, (int)sizeof(buf) - pos,
-            " ch=%d ins=%d fil=%d mot=%d spd=%d dir=%s mm=%ld.%ld mag=%s",
+            " ch=%d ins=%d fil=%d mot=%d spd=%d dir=%s mm=%ld.%ld mag=%s buf=%d drv=%d",
             ch,
             filament_channel_inserted[ch] ? 1 : 0,
             (int)MC_ONLINE_key_stu[ch],
-            motor_running[ch] ? 1 : 0,
+            channel_commanded(ch) ? 1 : 0,
             motor_speed[ch],
             dir_s,
             (long)mm_whole, (long)mm_frac,
-            mag
+            mag,
+            (int)(MC_libre_pull_pct((uint8_t)ch) + 0.5f),
+            motor_is_active(ch) ? 1 : 0
         );
     }
 
@@ -237,13 +254,10 @@ static void cmd_run(const char *args) {
         return;
     }
 
-    int spd = (motor_speed[ch] > 0) ? motor_speed[ch] : 50;
-    if (motor_speed[ch] == 0) motor_speed[ch] = 50;
-
-    /* Apply signed PWM: positive=FWD, negative=REV */
-    int pwm = pct_to_pwm(spd) * motor_dir[ch];
-    Motion_control_set_PWM((uint8_t)ch, pwm);
-    motor_running[ch] = true;
+    /* Feed assist: the motion state machine drives this channel from the
+       buffer position. Replaces any raw drive on it. */
+    MC_libre_set_raw((uint8_t)ch, false, 0);
+    MC_libre_set_assist((uint8_t)ch);
 
     char resp[32];
     snprintf(resp, sizeof(resp), "RUN ok ch=%d\n", ch);
@@ -259,11 +273,31 @@ static void cmd_stop(const char *args) {
         return;
     }
 
-    Motion_control_set_PWM((uint8_t)ch, 0);
-    motor_running[ch] = false;
+    MC_libre_set_raw((uint8_t)ch, false, 0);
+    if (MC_libre_get_assist() == (uint8_t)ch)
+        MC_libre_set_assist(0xFF);
 
     char resp[32];
     snprintf(resp, sizeof(resp), "STOP ok ch=%d\n", ch);
+    usart2_send_string(resp);
+}
+
+/* ---------- RAW command ---------- */
+
+static void cmd_raw(const char *args) {
+    int ch = parse_channel(args);
+    if (ch < 0) {
+        usart2_send_string("ERR invalid channel\n");
+        return;
+    }
+
+    if (motor_speed[ch] == 0) motor_speed[ch] = 50;
+    if (MC_libre_get_assist() == (uint8_t)ch)
+        MC_libre_set_assist(0xFF);
+    MC_libre_set_raw((uint8_t)ch, true, pct_to_pwm(motor_speed[ch]) * motor_dir[ch]);
+
+    char resp[32];
+    snprintf(resp, sizeof(resp), "RAW ok ch=%d\n", ch);
     usart2_send_string(resp);
 }
 
@@ -289,11 +323,9 @@ static void cmd_speed(const char *args) {
 
     motor_speed[ch] = pct;
 
-    /* Apply immediately if motor is running */
-    if (motor_running[ch]) {
-        int pwm = pct_to_pwm(pct) * motor_dir[ch];
-        Motion_control_set_PWM((uint8_t)ch, pwm);
-    }
+    /* SPEED/DIR only affect RAW drive; assist sets its own PWM. */
+    if (MC_libre_get_raw((uint8_t)ch))
+        MC_libre_set_raw((uint8_t)ch, true, pct_to_pwm(pct) * motor_dir[ch]);
 
     char resp[48];
     snprintf(resp, sizeof(resp), "SPEED ok ch=%d spd=%d\n", ch, pct);
@@ -332,11 +364,8 @@ static void cmd_dir(const char *args) {
 
     motor_dir[ch] = new_dir;
 
-    /* Re-apply PWM with new direction sign if motor is running */
-    if (motor_running[ch]) {
-        int pwm = pct_to_pwm(motor_speed[ch]) * motor_dir[ch];
-        Motion_control_set_PWM((uint8_t)ch, pwm);
-    }
+    if (MC_libre_get_raw((uint8_t)ch))
+        MC_libre_set_raw((uint8_t)ch, true, pct_to_pwm(motor_speed[ch]) * motor_dir[ch]);
 
     char resp[48];
     snprintf(resp, sizeof(resp), "DIR ok ch=%d dir=%s\n", ch, dir_name);
@@ -429,12 +458,25 @@ static void cmd_enable(const char *args) {
         return;
     }
 
-    /* Init ADC (filament switches) */
+    /* Init ADC (filament switches, buffer sensors) */
     ADC_DMA_init();
     ADC_DMA_wait_full();
+    IWDG->CTLR = 0xAAAA;
 
-    /* Init motors and AS5600 sensors */
+    /* Buffer slider calibration: load from flash, or measure the rest
+       position on first boot (sliders must not be touched). The stock
+       firmware does this at boot; without it the feed-assist loop works
+       from a default centre and pushes/pulls at rest. */
+    MC_PULL_calibration_boot();
+    IWDG->CTLR = 0xAAAA;
+
+    /* Init motors and AS5600 sensors. Learns each motor's direction on
+       first run (spins it for up to 2 s with 24V present). */
     Motion_control_init();
+    IWDG->CTLR = 0xAAAA;
+
+    /* Nothing in use until Klipper says so. */
+    MC_libre_set_assist(0xFF);
 
     /* Snapshot AS5600 angles for feed distance tracking */
     for (int ch = 0; ch < 4; ch++) {
@@ -475,9 +517,10 @@ static void cmd_disable(const char *args) {
     }
 
     /* Stop all motors */
+    MC_libre_set_assist(0xFF);
     for (int ch = 0; ch < 4; ch++) {
+        MC_libre_set_raw((uint8_t)ch, false, 0);
         Motion_control_set_PWM((uint8_t)ch, 0);
-        motor_running[ch] = false;
         motor_speed[ch] = 0;
     }
 
@@ -502,6 +545,9 @@ static void dispatch_command(const char *line) {
     } else if (strncmp(line, "STOP ", 5) == 0) {
         if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
         cmd_stop(line + 5);
+    } else if (strncmp(line, "RAW ", 4) == 0) {
+        if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
+        cmd_raw(line + 4);
     } else if (strncmp(line, "SPEED ", 6) == 0) {
         if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
         cmd_speed(line + 6);
@@ -619,7 +665,6 @@ void uart_protocol_tick(void) {
     } else {
         for (int ch = 0; ch < 4; ch++) {
             bool active = motor_is_active(ch);
-            motor_running[ch] = active;
 
             if (active) {
                 /* Flash white while feeding (100ms toggle) */

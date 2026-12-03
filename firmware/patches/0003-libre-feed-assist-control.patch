@@ -1,0 +1,143 @@
+Subject: [PATCH 3/3] Klipper control of the feed-assist state machine
+
+Lets uart_protocol.cpp put a channel into the firmware's own pressure-
+controlled feed assist (on_use), drive raw PWM that bypasses the motion
+state machine, and read the buffer slider position. Disables the buffer
+gestures (auto-unload, empty pull-out, hold-to-recalibrate) in the libre
+build so only Klipper commands move filament.
+
+Applies on top of 0001 and 0002.
+---
+diff --git a/src/Motion_control.cpp b/src/Motion_control.cpp
+index bb49e51..10a147b 100644
+--- a/src/Motion_control.cpp
++++ b/src/Motion_control.cpp
+@@ -247,6 +247,20 @@ static constexpr uint64_t AUTO_UNLOAD_MAX_MS         = 15000ull;
+ static constexpr uint64_t AUTO_UNLOAD_EMPTY_MS       = 1500ull;
+ static constexpr float    AUTO_UNLOAD_PWM_PULL       = 850.0f;
+ 
++// Buffer gestures (pull-and-release auto-unload, pull-out on an empty
++// channel, hold-to-recalibrate). In the libre/Klipper build only Klipper
++// commands may move filament: a toolhead retraction can mimic the
++// auto-unload gesture mid-print.
++#ifdef UART_PROTOCOL_ENABLED
++static constexpr bool kGestures = false;
++// Raw PWM override per channel (UART "RAW" command), bypasses the
++// motion state machine entirely.
++static uint8_t g_libre_raw_on[4]  = {0, 0, 0, 0};
++static int     g_libre_raw_pwm[4] = {0, 0, 0, 0};
++#else
++static constexpr bool kGestures = true;
++#endif
++
+ static uint8_t  auto_unload_arm[4]          = {0,0,0,0};
+ static uint8_t  auto_unload_active[4]       = {0,0,0,0};
+ static uint8_t  auto_unload_blocked[4]      = {0,0,0,0};
+@@ -2536,7 +2550,15 @@ static void motor_motion_run(int error, uint64_t time_now, uint32_t now_ticks)
+             continue;
+         }
+ 
+-        if (!filament_channel_inserted[i] ||
++#ifdef UART_PROTOCOL_ENABLED
++        if (g_libre_raw_on[i])
++        {
++            Motion_control_set_PWM(i, g_libre_raw_pwm[i]);
++            continue;
++        }
++#endif
++
++        if (!kGestures || !filament_channel_inserted[i] ||
+             (!auto_unload_active[i] && MOTOR_CONTROL[i].motion != filament_motion_enum::filament_motion_pressure_ctrl_idle))
+         {
+             auto_unload_arm[i]          = 0u;
+@@ -2624,7 +2646,7 @@ static void motor_motion_run(int error, uint64_t time_now, uint32_t now_ticks)
+             }
+         }
+ 
+-        const bool manual_empty_pull =
++        const bool manual_empty_pull = kGestures &&
+             filament_channel_inserted[i] &&
+             (MC_ONLINE_key_stu[i] == 0u) &&
+             (MC_PULL_pct_f[i] > 80.0f) &&
+@@ -2777,7 +2799,7 @@ void Motion_control_run(int error)
+         }
+     }
+ 
+-    if ((error <= 0) && all_no_filament())
++    if (kGestures && (error <= 0) && all_no_filament())
+     {
+         int pressed = -1;
+ 
+@@ -3122,3 +3144,53 @@ void Motion_control_init()
+ 
+     MOTOR_init();
+ }
++
++#ifdef UART_PROTOCOL_ENABLED
++// ===== libre/Klipper control API (used by uart_protocol.cpp) =====
++
++// Make `ch` the channel in use, so the motion state machine runs its
++// pressure-controlled feed assist on it (what the printer bus does when a
++// filament is selected). ch >= kChCount: no channel in use.
++void MC_libre_set_assist(uint8_t ch)
++{
++    auto &A = ams[motion_control_ams_num];
++    for (uint8_t i = 0; i < kChCount; i++)
++        A.filament[i].motion = _filament_motion::idle;
++
++    if (ch < kChCount)
++    {
++        A.now_filament_num = ch;
++        A.filament[ch].motion = _filament_motion::on_use;
++    }
++    else
++    {
++        A.now_filament_num = 0xFF;
++    }
++}
++
++uint8_t MC_libre_get_assist(void)
++{
++    return ams[motion_control_ams_num].now_filament_num;
++}
++
++void MC_libre_set_raw(uint8_t ch, bool on, int pwm)
++{
++    if (ch >= kChCount) return;
++    if (pwm >  PWM_lim) pwm =  PWM_lim;
++    if (pwm < -PWM_lim) pwm = -PWM_lim;
++    g_libre_raw_pwm[ch] = pwm;
++    g_libre_raw_on[ch]  = on ? 1u : 0u;
++    if (!on) Motion_control_set_PWM(ch, 0);
++}
++
++bool MC_libre_get_raw(uint8_t ch)
++{
++    return (ch < kChCount) && (g_libre_raw_on[ch] != 0u);
++}
++
++// Buffer slider position, 0-100 % (50 = neutral).
++float MC_libre_pull_pct(uint8_t ch)
++{
++    return (ch < kChCount) ? MC_PULL_pct_f[ch] : 0.0f;
++}
++#endif
+diff --git a/src/Motion_control.h b/src/Motion_control.h
+index c656692..141408a 100644
+--- a/src/Motion_control.h
++++ b/src/Motion_control.h
+@@ -20,6 +20,14 @@ extern float   MC_DM_KEY_NONE_THRESH[4];
+ extern bool    filament_channel_inserted[4];
+ extern uint8_t MC_ONLINE_key_stu[4];
+ 
++#ifdef UART_PROTOCOL_ENABLED
++void    MC_libre_set_assist(uint8_t ch);
++uint8_t MC_libre_get_assist(void);
++void    MC_libre_set_raw(uint8_t ch, bool on, int pwm);
++bool    MC_libre_get_raw(uint8_t ch);
++float   MC_libre_pull_pct(uint8_t ch);
++#endif
++
+ // platformio.ini: -DBAMBU_BUS_AMS_NUM
+ #ifndef BAMBU_BUS_AMS_NUM
+ #define BAMBU_BUS_AMS_NUM 0
