@@ -66,7 +66,11 @@ shopt -s nullglob
 PATCHES=("$HERE"/patches/*.patch)
 [ ${#PATCHES[@]} -gt 0 ] || die "no patches found in firmware/patches/"
 for p in "${PATCHES[@]}"; do
-  git -C "$BUILD" apply -p1 --whitespace=nowarn "$p" \
+  # GIT_CEILING_DIRECTORIES stops git from discovering this repo above
+  # $BUILD: inside a repo, git apply resolves `diff --git` paths from the
+  # repo root and silently skips them as outside the current directory.
+  GIT_CEILING_DIRECTORIES="$(dirname "$BUILD")" \
+    git -C "$BUILD" apply -p1 --whitespace=nowarn "$p" \
     || die "patch failed to apply: $(basename "$p")
 
   This usually means firmware/upstream moved off V10.5, or a patch was

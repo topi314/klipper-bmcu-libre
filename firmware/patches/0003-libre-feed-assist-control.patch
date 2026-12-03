@@ -8,8 +8,6 @@ build so only Klipper commands move filament.
 
 Applies on top of 0001 and 0002.
 ---
-diff --git a/src/Motion_control.cpp b/src/Motion_control.cpp
-index bb49e51..10a147b 100644
 --- a/src/Motion_control.cpp
 +++ b/src/Motion_control.cpp
 @@ -247,6 +247,20 @@ static constexpr uint64_t AUTO_UNLOAD_MAX_MS         = 15000ull;
@@ -122,8 +120,6 @@ index bb49e51..10a147b 100644
 +    return (ch < kChCount) ? MC_PULL_pct_f[ch] : 0.0f;
 +}
 +#endif
-diff --git a/src/Motion_control.h b/src/Motion_control.h
-index c656692..141408a 100644
 --- a/src/Motion_control.h
 +++ b/src/Motion_control.h
 @@ -20,6 +20,14 @@ extern float   MC_DM_KEY_NONE_THRESH[4];
