@@ -1,0 +1,65 @@
+--- a/src/Motion_control.cpp	2026-12-03 23:44:07.253281249 +0100
++++ b/src/Motion_control.cpp	2026-12-03 23:44:07.281069250 +0100
+@@ -257,6 +257,21 @@
+ // motion state machine entirely.
+ static uint8_t g_libre_raw_on[4]  = {0, 0, 0, 0};
+ static int     g_libre_raw_pwm[4] = {0, 0, 0, 0};
++// Diagnostic: write both H-bridge compare registers exactly as given.
++static uint8_t  g_libre_direct_on[4] = {0, 0, 0, 0};
++static uint16_t g_libre_direct_a[4]  = {0, 0, 0, 0};
++static uint16_t g_libre_direct_b[4]  = {0, 0, 0, 0};
++static void libre_write_cvr(uint8_t ch, uint16_t a, uint16_t b)
++{
++    switch (ch)
++    {
++    case 3: TIM_SetCompare1(TIM2, a); TIM_SetCompare2(TIM2, b); break;
++    case 2: TIM_SetCompare1(TIM3, a); TIM_SetCompare2(TIM3, b); break;
++    case 1: TIM_SetCompare1(TIM4, a); TIM_SetCompare2(TIM4, b); break;
++    case 0: TIM_SetCompare3(TIM4, a); TIM_SetCompare4(TIM4, b); break;
++    default: break;
++    }
++}
+ #else
+ static constexpr bool kGestures = true;
+ #endif
+@@ -2551,6 +2566,11 @@
+         }
+ 
+ #ifdef UART_PROTOCOL_ENABLED
++        if (g_libre_direct_on[i])
++        {
++            libre_write_cvr(i, g_libre_direct_a[i], g_libre_direct_b[i]);
++            continue;
++        }
+         if (g_libre_raw_on[i])
+         {
+             Motion_control_set_PWM(i, g_libre_raw_pwm[i]);
+@@ -3207,4 +3227,18 @@
+ {
+     return (ch < kChCount) ? MC_PULL_pct_f[ch] : 0.0f;
+ }
++
++// Diagnostic: hold the channel's two compare registers at a/b (0-1000),
++// bypassing the motion state machine; on=false returns to normal (brake).
++void MC_libre_set_direct(uint8_t ch, bool on, uint16_t a, uint16_t b)
++{
++    if (ch >= kChCount) return;
++    if (a > 1000) a = 1000;
++    if (b > 1000) b = 1000;
++    g_libre_direct_a[ch]  = a;
++    g_libre_direct_b[ch]  = b;
++    g_libre_direct_on[ch] = on ? 1u : 0u;
++    if (on) { g_libre_raw_on[ch] = 0u; libre_write_cvr(ch, a, b); }
++    else    Motion_control_set_PWM(ch, 0);
++}
+ #endif
+--- a/src/Motion_control.h	2026-12-03 23:44:07.256042035 +0100
++++ b/src/Motion_control.h	2026-12-03 23:44:07.281255997 +0100
+@@ -27,6 +27,7 @@
+ bool    MC_libre_get_raw(uint8_t ch);
+ float   MC_libre_pull_pct(uint8_t ch);
+ bool    MC_libre_latched(uint8_t ch);
++void    MC_libre_set_direct(uint8_t ch, bool on, uint16_t a, uint16_t b);
+ #endif
+ 
+ // platformio.ini: -DBAMBU_BUS_AMS_NUM

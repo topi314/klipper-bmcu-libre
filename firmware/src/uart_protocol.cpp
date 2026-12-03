@@ -11,6 +11,11 @@
  *   RAW <ch>   fixed PWM from SPEED/DIR, bypassing the state machine (for
  *              bench tests: direction, wiring). STOP ends it.
  *   CALIBRATE  interactive buffer-slider sweep (LED-guided), stored in flash.
+ *   PWMRAW <ch> <a> <b> | PWMRAW <ch> off
+ *              diagnostic: hold the channel's two H-bridge compare registers
+ *              at a/b (0-1000; 1000 = always high), bypassing everything.
+ *   PINS       diagnostic: compare values, measured duty at each H-bridge
+ *              input pin, pin modes, remap and timer registers.
  *              ENABLE only loads a stored calibration and reports cal=0/1.
  *
  * Writing the PWM directly, as earlier versions did, is overwritten by the
@@ -278,6 +283,7 @@ static void cmd_stop(const char *args) {
     }
 
     MC_libre_set_raw((uint8_t)ch, false, 0);
+    MC_libre_set_direct((uint8_t)ch, false, 0, 0);
     if (MC_libre_get_assist() == (uint8_t)ch)
         MC_libre_set_assist(0xFF);
 
@@ -535,6 +541,87 @@ static void cmd_calibrate(void) {
     usart2_send_string(cal_loaded ? "CALIBRATE ok\n" : "CALIBRATE failed\n");
 }
 
+/* ---------- PWMRAW / PINS diagnostics ---------- */
+
+static void cmd_pwmraw(const char *args) {
+    int ch = parse_channel(args);
+    if (ch < 0 || args[1] != ' ') {
+        usart2_send_string("ERR usage: PWMRAW <ch> <a> <b> | PWMRAW <ch> off\n");
+        return;
+    }
+    const char *p = args + 2;
+    char resp[48];
+    if (strncmp(p, "off", 3) == 0) {
+        MC_libre_set_direct((uint8_t)ch, false, 0, 0);
+        snprintf(resp, sizeof(resp), "PWMRAW ok ch=%d off\n", ch);
+        usart2_send_string(resp);
+        return;
+    }
+    char *end;
+    long a = strtol(p, &end, 10);
+    if (end == p) { usart2_send_string("ERR usage: PWMRAW <ch> <a> <b>\n"); return; }
+    long b = strtol(end, &end, 10);
+    if (a < 0) a = 0;
+    if (a > 1000) a = 1000;
+    if (b < 0) b = 0;
+    if (b > 1000) b = 1000;
+    if (MC_libre_get_assist() == (uint8_t)ch)
+        MC_libre_set_assist(0xFF);
+    MC_libre_set_direct((uint8_t)ch, true, (uint16_t)a, (uint16_t)b);
+    snprintf(resp, sizeof(resp), "PWMRAW ok ch=%d a=%ld b=%ld\n", ch, a, b);
+    usart2_send_string(resp);
+}
+
+/* H-bridge input pins per channel: side a (positive PWM), side b. */
+static GPIO_TypeDef *const pin_port_a[4] = { GPIOB, GPIOB, GPIOB, GPIOA };
+static const uint8_t       pin_num_a[4]  = { 8, 6, 4, 15 };
+static GPIO_TypeDef *const pin_port_b[4] = { GPIOB, GPIOB, GPIOB, GPIOB };
+static const uint8_t       pin_num_b[4]  = { 9, 7, 5, 3 };
+
+static uint32_t pin_cfg(GPIO_TypeDef *port, uint8_t pin) {
+    uint32_t r = (pin < 8) ? port->CFGLR : port->CFGHR;
+    return (r >> ((pin & 7u) * 4u)) & 0xFu;
+}
+
+static void cmd_pins(void) {
+    /* Sample both input registers many times; the share of samples with the
+       pin high is the duty actually present on the pin. */
+    uint32_t hi_a[4] = {0, 0, 0, 0}, hi_b[4] = {0, 0, 0, 0};
+    const uint32_t N = 20000;
+    for (uint32_t k = 0; k < N; k++) {
+        const uint32_t ia = GPIOA->INDR, ib = GPIOB->INDR;
+        for (int ch = 0; ch < 4; ch++) {
+            const uint32_t va = (pin_port_a[ch] == GPIOA) ? ia : ib;
+            const uint32_t vb = (pin_port_b[ch] == GPIOA) ? ia : ib;
+            hi_a[ch] += (va >> pin_num_a[ch]) & 1u;
+            hi_b[ch] += (vb >> pin_num_b[ch]) & 1u;
+        }
+        if ((k & 1023u) == 0u) IWDG->CTLR = 0xAAAA;
+        for (volatile uint32_t d = 0; d < (k % 7u); d++) { }
+    }
+
+    const uint16_t cva[4] = { TIM4->CH3CVR, TIM4->CH1CVR, TIM3->CH1CVR, TIM2->CH1CVR };
+    const uint16_t cvb[4] = { TIM4->CH4CVR, TIM4->CH2CVR, TIM3->CH2CVR, TIM2->CH2CVR };
+
+    char buf[384];
+    int pos = snprintf(buf, sizeof(buf), "PINS ok");
+    for (int ch = 0; ch < 4; ch++) {
+        pos += snprintf(buf + pos, sizeof(buf) - pos,
+            " ch=%d cv=%u/%u duty=%lu/%lu cfg=%lX/%lX",
+            ch, cva[ch], cvb[ch],
+            (unsigned long)(hi_a[ch] * 1000u / N), (unsigned long)(hi_b[ch] * 1000u / N),
+            (unsigned long)pin_cfg(pin_port_a[ch], pin_num_a[ch]),
+            (unsigned long)pin_cfg(pin_port_b[ch], pin_num_b[ch]));
+    }
+    pos += snprintf(buf + pos, sizeof(buf) - pos,
+        " pcfr1=%08lX t2=%04X/%04X/%04X/%u/%u t3=%04X/%04X/%04X/%u/%u t4=%04X/%04X/%04X/%04X/%u/%u\n",
+        (unsigned long)AFIO->PCFR1,
+        TIM2->CTLR1, TIM2->CCER, TIM2->CHCTLR1, TIM2->ATRLR, TIM2->PSC,
+        TIM3->CTLR1, TIM3->CCER, TIM3->CHCTLR1, TIM3->ATRLR, TIM3->PSC,
+        TIM4->CTLR1, TIM4->CCER, TIM4->CHCTLR1, TIM4->CHCTLR2, TIM4->ATRLR, TIM4->PSC);
+    usart2_send_string(buf);
+}
+
 /* ---------- DISABLE command ---------- */
 
 static void cmd_disable(const char *args) {
@@ -548,6 +635,7 @@ static void cmd_disable(const char *args) {
     MC_libre_set_assist(0xFF);
     for (int ch = 0; ch < 4; ch++) {
         MC_libre_set_raw((uint8_t)ch, false, 0);
+        MC_libre_set_direct((uint8_t)ch, false, 0, 0);
         Motion_control_set_PWM((uint8_t)ch, 0);
         motor_speed[ch] = 0;
     }
@@ -567,6 +655,12 @@ static void dispatch_command(const char *line) {
         cmd_disable(line + 7);
     } else if (strncmp(line, "STATUS", 6) == 0) {
         send_status_response();
+    } else if (strncmp(line, "PWMRAW ", 7) == 0) {
+        if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
+        cmd_pwmraw(line + 7);
+    } else if (strncmp(line, "PINS", 4) == 0) {
+        if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
+        cmd_pins();
     } else if (strncmp(line, "CALIBRATE", 9) == 0) {
         if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
         cmd_calibrate();
