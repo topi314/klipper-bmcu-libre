@@ -77,6 +77,8 @@ class BMCUTester:
             self.assert_true(f"Contains ch={ch}", f"ch={ch}" in resp)
         self.assert_true("Contains fil=", "fil=" in resp)
         self.assert_true("Contains mot=", "mot=" in resp)
+        self.assert_true("Contains spd=", "spd=" in resp)
+        self.assert_true("Contains dir=", "dir=" in resp)
         self.assert_true("Contains mm=", "mm=" in resp)
         self.assert_true("Contains mag=", "mag=" in resp)
 
@@ -90,6 +92,21 @@ class BMCUTester:
         resp = self.send_recv("STOP 0")
         self.assert_true("STOP ok", resp.startswith("STOP ok"), resp)
         self.assert_true("STOP ch=0", "ch=0" in resp, resp)
+
+    def test_speed_dir(self):
+        """FW-04: SPEED and DIR commands per channel."""
+        print("\n[test_speed_dir] FW-04")
+        resp = self.send_recv("SPEED 0 75")
+        self.assert_true("SPEED ok", resp.startswith("SPEED ok"), resp)
+        self.assert_true("spd=75", "spd=75" in resp, resp)
+
+        resp = self.send_recv("DIR 0 REV")
+        self.assert_true("DIR ok", resp.startswith("DIR ok"), resp)
+        self.assert_true("dir=REV", "dir=REV" in resp, resp)
+
+        # Reset
+        self.send_recv("DIR 0 FWD")
+        self.send_recv("SPEED 0 0")
 
     def test_motor_state(self):
         """FW-06: Motor state reflected in STATUS."""
@@ -189,6 +206,7 @@ def main():
         t.test_uart_connect,
         t.test_status_response,
         t.test_run_stop,
+        t.test_speed_dir,
         t.test_motor_state,
         t.test_as5600_state,
         t.test_error_handling,

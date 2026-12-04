@@ -61,6 +61,8 @@ You should see a per-channel status table showing filament presence, motor state
 | `BMCU_STATUS` | Print per-channel status table |
 | `BMCU_RUN CHANNEL=N` | Start feeder motor on channel N |
 | `BMCU_STOP CHANNEL=N` | Stop feeder motor on channel N |
+| `BMCU_SPEED CHANNEL=N SPEED=75` | Set motor speed (0-100%) |
+| `BMCU_DIR CHANNEL=N DIR=FWD` | Set motor direction (FWD/REV) |
 | `BMCU_ENABLE` | Send ENABLE to firmware (init hardware) |
 | `BMCU_DISCONNECT` | Disable firmware and release serial port (for flashing) |
 | `BMCU_CONNECT` | Reconnect serial port and resume polling |

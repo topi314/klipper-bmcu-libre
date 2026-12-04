@@ -40,6 +40,7 @@ stall_gcode:
     PAUSE                   # GCode to run on blockage (filament present but not moving)
 event_delay: 3.0            # Debounce delay in seconds before triggering events
 pause_on_runout: True       # Whether to auto-pause on runout
+direction_invert: False     # Set True if FWD ejects filament instead of feeding
 require_motor_running: True # Set False for a passive-encoder setup (see below)
 pause_on_stall: True        # Whether to auto-pause on a detected blockage
 min_measured_mm: 1.0        # Encoder movement (mm) within stall_timeout_s that counts as "alive"
@@ -56,6 +57,7 @@ pause_on_encoder_fault: False  # Whether to auto-pause on a detected encoder fau
 | `stall_gcode` | (empty) | GCode macro to execute on blockage/stall |
 | `event_delay` | `3.0` | Seconds to debounce before triggering events |
 | `pause_on_runout` | `True` | Auto-pause print on runout |
+| `direction_invert` | `False` | Set True if FWD ejects filament instead of feeding (some V2.2 hardware has reversed motor wiring) |
 | `require_motor_running` | `True` | Whether the BMCU's own feeder motor must be running for stall detection to evaluate. Set False for a passive-encoder setup — see "Passive-encoder setups" below |
 | `pause_on_stall` | `True` | Auto-pause print on a detected blockage, independently of `stall_gcode` — see the upgrade callout below |
 | `min_measured_mm` | `1.0` | Encoder movement (mm) within `stall_timeout_s` that counts as "alive" — the noise floor |
@@ -67,14 +69,13 @@ Channels are numbered 0–3, corresponding to the physical BMCU channel connecto
 
 #### Deprecated options
 
-`slip_ratio`, `stall_window_polls`, `stall_startup_ignore_polls` and `direction_invert` are accepted and silently ignored — Klipper rejects a config option no module reads, so removing them would stop an existing printer booting on an unedited config. They will be removed in a later release; delete them from your config once you've migrated to `min_measured_mm` / `stall_timeout_s` / `min_commanded_mm` above.
+`slip_ratio`, `stall_window_polls` and `stall_startup_ignore_polls` are accepted and silently ignored — Klipper rejects a config option no module reads, so removing them would stop an existing printer booting on an unedited config. They will be removed in a later release; delete them from your config once you've migrated to `min_measured_mm` / `stall_timeout_s` / `min_commanded_mm` above.
 
 | Parameter | Status |
 |-----------|--------|
 | `slip_ratio` | Deprecated — accepted, ignored |
 | `stall_window_polls` | Deprecated — accepted, ignored |
 | `stall_startup_ignore_polls` | Deprecated — accepted, ignored |
-| `direction_invert` | Deprecated — accepted, ignored (feed assist learns each motor's direction itself) |
 
 #### Passive-encoder setups
 
@@ -105,6 +106,9 @@ A magnet status of `offline` (or any value other than `ok`/`low`/`high`/`unknown
 | `BMCU_STATUS [UNIT=name]` | Print per-channel status table (all units, or one) |
 | `BMCU_RUN CHANNEL=N` | Start feed assist on channel N: the firmware's pressure loop feeds as fast as the toolhead pulls on the buffer. One channel per unit at a time |
 | `BMCU_STOP CHANNEL=N` | Stop feed assist or raw drive on channel N |
+| `BMCU_RAW CHANNEL=N` | Drive channel N at a fixed `BMCU_SPEED`/`BMCU_DIR`, bypassing feed assist (bench tests such as checking direction). `BMCU_STOP` ends it |
+| `BMCU_SPEED CHANNEL=N SPEED=S` | Set raw-drive speed (0–100) on channel N; feed assist ignores it |
+| `BMCU_DIR CHANNEL=N DIR=FWD\|REV` | Set raw-drive direction on channel N; feed assist learns direction itself |
 | `BMCU_ENABLE [UNIT=name]` | Send ENABLE to firmware (init hardware) |
 | `BMCU_DISCONNECT [UNIT=name]` | Disable firmware and release serial port for flashing |
 | `BMCU_CONNECT [UNIT=name]` | Reconnect serial port after flashing, or after plugging in a unit that was missing at startup |

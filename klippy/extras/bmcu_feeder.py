@@ -19,9 +19,7 @@ import time as _time
 # ---------------------------------------------------------------------------
 
 _STATUS_FIELD_RE = re.compile(
-    # spd=/dir= came from the removed raw drive; still accepted from older
-    # firmware, ignored.
-    r'ch=(\d) ins=(\d) fil=(\d) mot=(\d)(?: spd=\d+ dir=\w+)? mm=(-?[\d.]+) mag=(\w+)'
+    r'ch=(\d) ins=(\d) fil=(\d) mot=(\d) spd=(\d+) dir=(\w+) mm=(-?[\d.]+) mag=(\w+)'
     r'(?: buf=(\d+))?(?: drv=(\d))?(?: lat=(\d))?')
 
 logger = logging.getLogger(__name__)
@@ -176,6 +174,7 @@ class BmcuChannel:
         self.extruder = config.get('extruder', None)
         self.event_delay = config.getfloat('event_delay', 3., minval=0.)
         self.pause_on_runout = config.getboolean('pause_on_runout', True)
+        self.direction_invert = config.getboolean('direction_invert', False)
         # Passive-encoder support: default True preserves the historical
         # gate (stall detection requires the BMCU's own feeder motor to be
         # running). Set False per channel when the BMCU is used as a
@@ -209,10 +208,8 @@ class BmcuChannel:
         # `is not None`, never truthiness -- a configured 0 is falsy but
         # present. Values are intentionally not stored or consulted.
         self._deprecated_present = []
-        # direction_invert only flipped the removed BMCU_DIR raw drive; feed
-        # assist learns each motor's direction itself.
         for _dep_name in ('slip_ratio', 'stall_window_polls',
-                           'stall_startup_ignore_polls', 'direction_invert'):
+                           'stall_startup_ignore_polls'):
             if config.get(_dep_name, None) is not None:
                 self._deprecated_present.append(_dep_name)
         # Activity tracker: encoder reading/time at last confirmed movement,
@@ -250,6 +247,8 @@ class BmcuChannel:
             'channel_inserted': False,
             'filament_present': False,
             'motor_running': False,
+            'speed': 0,
+            'direction': 'FWD',
             'feed_mm': 0.0,
             'mag_status': 'unknown',
             'buffer_pct': None,
@@ -507,12 +506,43 @@ class BmcuFeeder:
             return
         self._serial.send("RUN %d\n" % self._channels[ch_id].index)
 
+    def _cmd_raw(self, gcmd):
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
+        if ch_id not in self._channels:
+            gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
+            return
+        self._serial.send("RAW %d\n" % self._channels[ch_id].index)
+
     def _cmd_stop(self, gcmd):
         ch_id = gcmd.get_int('CHANNEL', minval=0)
         if ch_id not in self._channels:
             gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
             return
         self._serial.send("STOP %d\n" % self._channels[ch_id].index)
+
+    def _cmd_speed(self, gcmd):
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
+        speed = gcmd.get_int('SPEED', minval=0, maxval=100)
+        if ch_id not in self._channels:
+            gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
+            return
+        ch = self._channels[ch_id]
+        self._serial.send("SPEED %d %d\n" % (ch.index, speed))
+
+    def _cmd_dir(self, gcmd):
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
+        direction = gcmd.get('DIR')
+        if direction not in ('FWD', 'REV'):
+            raise gcmd.error("BMCU: DIR must be FWD or REV, got '%s'" % direction)
+        if ch_id not in self._channels:
+            gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
+            return
+        ch = self._channels[ch_id]
+        if ch.direction_invert:
+            wire_dir = 'REV' if direction == 'FWD' else 'FWD'
+        else:
+            wire_dir = direction
+        self._serial.send("DIR %d %s\n" % (ch.index, wire_dir))
 
     def _cmd_reset_feed(self, gcmd):
         ch_id = gcmd.get_int('CHANNEL', default=None, minval=0)
@@ -538,18 +568,20 @@ class BmcuFeeder:
         else:
             lines = ["BMCU Status (unit %s%s):" % (
                 self.unit, "" if self._serial is not None else ", disconnected")]
-        lines.append("%-4s %-8s %-7s %-9s %-8s %-6s" %
-                     ("CH", "Filament", "Motor", "Feed(mm)", "Magnet",
-                      "Buffer"))
-        lines.append("-" * 50)
+        lines.append("%-4s %-8s %-7s %-6s %-5s %-9s %-8s %-6s" %
+                     ("CH", "Filament", "Motor", "Speed", "Dir", "Feed(mm)",
+                      "Magnet", "Buffer"))
+        lines.append("-" * 62)
         for ch_id in sorted(self._channels.keys()):
             s = self._channels[ch_id].state
             buf = s.get('buffer_pct')
-            lines.append("%-4d %-8s %-7s %-9.1f %-8s %-6s" % (
+            lines.append("%-4d %-8s %-7s %-6d %-5s %-9.1f %-8s %-6s" % (
                 ch_id,
                 "present" if s.get('filament_present') else "absent",
                 ("latched" if s.get('assist_latched') else
                  "running" if s.get('motor_running') else "stopped"),
+                s.get('speed', 0),
+                s.get('direction', 'FWD'),
                 s.get('feed_mm', 0.0),
                 s.get('mag_status', '?'),
                 "%d%%" % buf if buf is not None else "-",
@@ -580,13 +612,15 @@ class BmcuFeeder:
                 'channel_inserted': m.group(2) == '1',
                 'filament_present': m.group(3) != '0',
                 'motor_running':    m.group(4) == '1',
-                'feed_mm':          float(m.group(5)),
-                'mag_status':       m.group(6),
+                'speed':            int(m.group(5)),
+                'direction':        m.group(6),
+                'feed_mm':          float(m.group(7)),
+                'mag_status':       m.group(8),
                 # Newer firmware: buffer slider position (0-100, 50 =
                 # neutral) and whether the motor is actually being driven.
-                'buffer_pct':       int(m.group(7)) if m.group(7) else None,
-                'motor_driving':    m.group(8) == '1',
-                'assist_latched':   m.group(9) == '1',
+                'buffer_pct':       int(m.group(9)) if m.group(9) else None,
+                'motor_driving':    m.group(10) == '1',
+                'assist_latched':   m.group(11) == '1',
             })
             if not ch._feed_mm_initialized:
                 ch._feed_mm_at_reset = ch.state['feed_mm']
@@ -875,6 +909,8 @@ class BmcuFeeder:
                     ch.state.get('filament_present', False)),
                 'motor_running': bool(ch.state.get('motor_running', False)),
                 'feed_mm': float(ch.state.get('feed_mm', 0.0)),
+                'speed': int(ch.state.get('speed', 0)),
+                'direction': str(ch.state.get('direction', 'FWD')),
                 'mag_status': str(ch.state.get('mag_status', 'unknown')),
                 'sensor_enabled': bool(ch.sensor_enabled),
                 'feed_mm_since_reset': float(
@@ -953,8 +989,15 @@ class BmcuRegistry:
         reg = self.gcode.register_command
         reg('BMCU_RUN', self._route('_cmd_run'),
             desc="Start BMCU feed assist on a channel: BMCU_RUN CHANNEL=0")
+        reg('BMCU_RAW', self._route('_cmd_raw'),
+            desc="Drive BMCU motor at fixed BMCU_SPEED/BMCU_DIR, bypassing"
+                 " feed assist (bench tests): BMCU_RAW CHANNEL=0")
         reg('BMCU_STOP', self._route('_cmd_stop'),
             desc="Stop BMCU feeder motor: BMCU_STOP CHANNEL=0")
+        reg('BMCU_SPEED', self._route('_cmd_speed'),
+            desc="Set BMCU motor speed: BMCU_SPEED CHANNEL=0 SPEED=75")
+        reg('BMCU_DIR', self._route('_cmd_dir'),
+            desc="Set BMCU motor direction: BMCU_DIR CHANNEL=0 DIR=FWD")
         reg('BMCU_RESET_FEED', self._cmd_reset_feed,
             desc="Reset BMCU feed distance counter: BMCU_RESET_FEED [CHANNEL=0]")
         reg('BMCU_STATUS', self._cmd_status,
