@@ -91,7 +91,7 @@ The `bmcu_libre` environment — added by `firmware/patches/0002-platformio-bmcu
 |------|-------|--------|
 | `BMCU_LIBRE` | `1` | Enables libre firmware mode |
 | `UART_BAUD` | `115200` | Sets UART baud rate for Klipper communication |
-| `UART_PROTOCOL_ENABLED` | `1` | Enables the STATUS/RUN/STOP/RAW/SPEED/DIR/CALIBRATE protocol |
+| `UART_PROTOCOL_ENABLED` | `1` | Enables the STATUS/RUN/STOP/CALIBRATE protocol |
 | `DISABLE_BAMBUBUS` | `1` | Disables the BambuBus protocol (not needed for Klipper) |
 
 ## Flashing while Klipper is running
@@ -119,7 +119,7 @@ screen /dev/serial/by-path/YOUR_PATH_HERE 115200
 # ENABLE ok fil=XXXX mag=ok/ok/ok/ok cal=1
 
 # Type STATUS and press Enter. You should see output like:
-# STATUS ok ch=0 ins=1 fil=1 mot=0 spd=0 dir=FWD mm=0.0 mag=ok buf=50 drv=0 lat=0 ch=1 ...
+# STATUS ok ch=0 ins=1 fil=1 mot=0 mm=0.0 mag=ok buf=50 drv=0 lat=0 ch=1 ins=1 fil=0 ...
 
 # Press Ctrl-A then K to exit screen.
 ```

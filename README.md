@@ -101,8 +101,6 @@ The Klipper extra exposes the following gcode commands:
 | `BMCU_RUN CHANNEL=0` | Enable feeder on channel 0–3 |
 | `BMCU_STOP CHANNEL=0` | Disable feeder on channel 0–3 |
 | `BMCU_STATUS` | Report per-channel filament presence and motion state |
-| `BMCU_SPEED CHANNEL=0 SPEED=50` | Set motor speed on channel 0–3 (0–100%) |
-| `BMCU_DIR CHANNEL=0 DIR=REV` | Set motor direction on channel 0–3 (FWD/REV) |
 | `SET_BMCU_SENSOR CHANNEL=0 ENABLE=0` | Disable/enable runout detection for channel 0–3 |
 
 Runout detection on any active channel triggers a configurable Klipper pause macro.

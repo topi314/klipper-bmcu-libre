@@ -211,6 +211,22 @@ class TestFeedAssistFirmwareFields:
         assert st['1']['buffer_pct'] == 50
         assert st['1']['motor_driving'] is False
 
+    def test_current_firmware_line_without_spd_dir(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        for cb in printer._event_handlers.get('klippy:ready', []):
+            cb()
+        fs['a']._dispatch_status_line(
+            "STATUS ok ch=0 ins=1 fil=1 mot=1 mm=4.5 mag=low buf=40 drv=0 "
+            "lat=1 ch=1 ins=1 fil=0 mot=0 mm=0.0 mag=offline buf=50 drv=0 lat=0")
+        st = printer.lookup_object('bmcu').get_status(0.)['channels']
+        assert st['0']['feed_mm'] == 4.5
+        assert st['0']['mag_status'] == 'low'
+        assert st['0']['buffer_pct'] == 40
+        assert st['0']['assist_latched'] is True
+        assert st['1']['mag_status'] == 'offline'
+        assert st['1']['filament_present'] is False
+
     def test_old_firmware_line_still_parses(self, monkeypatch):
         printer, fs, _ = _build(monkeypatch, SIX)
         _connect(printer)
@@ -220,14 +236,6 @@ class TestFeedAssistFirmwareFields:
         assert st['0']['buffer_pct'] is None
         assert st['0']['filament_present'] is True
 
-
-    def test_raw_routes_with_physical_index(self, monkeypatch):
-        printer, fs, _ = _build(monkeypatch, SIX)
-        _connect(printer)
-        sb = _serial_of(fs['b'])
-        sb._written = b""
-        printer.lookup_object('gcode')._commands['BMCU_RAW'](MockGcmd({'CHANNEL': 5}))
-        assert sb._written == b"RAW 1\n"
 
 class TestMissingUnit:
     """A unit whose port cannot be opened only warns: Klipper and the

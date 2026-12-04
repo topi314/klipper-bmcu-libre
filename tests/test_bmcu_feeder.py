@@ -473,7 +473,7 @@ _VALID_SERIAL = '/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb
 
 
 class TestBmcuGcodeCommands:
-    """Tests for BMCU_RUN, BMCU_STOP, BMCU_SPEED, BMCU_DIR, BMCU_STATUS,
+    """Tests for BMCU_RUN, BMCU_STOP, BMCU_STATUS,
     SET_BMCU_SENSOR command handlers."""
 
     def _make_feeder_with_channels(self, monkeypatch, ch_ids=(0,)):
@@ -525,24 +525,6 @@ class TestBmcuGcodeCommands:
         feeder._cmd_stop(gcmd)
         assert ms._written == b"STOP 1\n", "BMCU_STOP CHANNEL=1 must write 'STOP 1\\n'"
 
-    def test_cmd_speed(self, monkeypatch):
-        """BMCU_SPEED CHANNEL=0 SPEED=75 sends 'SPEED 0 75\\n'."""
-        feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(0,))
-        ms = serials[0]
-
-        gcmd = MockGcmd({'CHANNEL': 0, 'SPEED': 75})
-        feeder._cmd_speed(gcmd)
-        assert ms._written == b"SPEED 0 75\n", "BMCU_SPEED CHANNEL=0 SPEED=75 must write 'SPEED 0 75\\n'"
-
-    def test_cmd_dir(self, monkeypatch):
-        """BMCU_DIR CHANNEL=0 DIR=REV sends 'DIR 0 REV\\n'."""
-        feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(0,))
-        ms = serials[0]
-
-        gcmd = MockGcmd({'CHANNEL': 0, 'DIR': 'REV'})
-        feeder._cmd_dir(gcmd)
-        assert ms._written == b"DIR 0 REV\n", "BMCU_DIR CHANNEL=0 DIR=REV must write 'DIR 0 REV\\n'"
-
     def test_cmd_status(self, monkeypatch):
         """BMCU_STATUS responds with header, column headers, separator, and data rows."""
         feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(0,))
@@ -564,7 +546,7 @@ class TestBmcuGcodeCommands:
         assert "BMCU Status:" in output, "Status output must contain 'BMCU Status:' header"
         assert "CH" in output and "Filament" in output and "Motor" in output, \
             "Status output must contain column headers"
-        assert "-" * 55 in output, "Status output must contain 55-hyphen separator"
+        assert "-" * 50 in output, "Status output must contain 50-hyphen separator"
         # Data row checks
         assert "present" in output
         assert "running" in output
@@ -589,119 +571,18 @@ class TestBmcuGcodeCommands:
 # Phase 07 Plan 01 Task 1: direction_invert config option (DIR-INV-01..05)
 # ===========================================================================
 
-class TestDirectionInvert:
-    """Tests for direction_invert config option on BmcuChannel."""
+class TestDirectionInvertDeprecated:
+    """direction_invert only flipped the removed BMCU_DIR raw drive. It is
+    still accepted (Klipper rejects unread options) and reported as
+    deprecated."""
 
-    def _make_feeder_with_invert(self, monkeypatch, ch_ids=(0,),
-                                  invert_map=None):
-        """Helper: build a connected BmcuFeeder where channels may have
-        direction_invert set.  invert_map is {ch_id: True/False}."""
-        from klippy.extras.bmcu_feeder import BmcuFeeder, BmcuChannel
-
-        if invert_map is None:
-            invert_map = {}
-
-        cfg = MockConfig({'serial': _VALID_SERIAL}, name='bmcu_feeder')
-        feeder = BmcuFeeder(cfg)
-
-        for ch_id in ch_ids:
-            params = {'extruder': 'extruder'}
-            if ch_id in invert_map:
-                params['direction_invert'] = invert_map[ch_id]
-            ch_cfg = MockConfig(params, name='bmcu_channel %d' % ch_id)
-            ch_cfg.printer = cfg.printer
-            cfg.printer.add_object('bmcu_channel %d' % ch_id,
-                                   BmcuChannel(ch_cfg))
-
-        serial_instances = []
-
-        def mock_serial_cls():
-            ms = MockSerial()
-            serial_instances.append(ms)
-            return ms
-
-        monkeypatch.setattr('klippy.extras.bmcu_feeder.serial.Serial',
-                            mock_serial_cls)
-        feeder._handle_connect()
-        # _handle_ready resolves ch._extruder_obj / ch._stall_enabled and
-        # sets _estimated_print_time, matching real Klipper startup order
-        # (the poll timer that drives _check_events is only ever registered
-        # after _handle_ready). No 'extruder' object is registered here, so
-        # this cleanly disables stall detection for these channels via the
-        # existing extruder-lookup-failure path rather than leaving
-        # _stall_enabled/_extruder_obj in the inconsistent __init__-only
-        # state these direction-only tests don't exercise.
-        feeder._handle_ready()
-        feeder.reactor.unregister_timer(feeder._poll_timer_handle)
-        for ms in serial_instances:
-            ms._written = b""
-        return feeder, serial_instances
-
-    def test_fwd_inverted_sends_rev(self, monkeypatch):
-        """BMCU_DIR CHANNEL=0 DIR=FWD with direction_invert=True sends 'DIR 0 REV\\n'."""
-        feeder, serials = self._make_feeder_with_invert(
-            monkeypatch, ch_ids=(0,), invert_map={0: True})
-        ms = serials[0]
-
-        gcmd = MockGcmd({'CHANNEL': 0, 'DIR': 'FWD'})
-        feeder._cmd_dir(gcmd)
-        assert ms._written == b"DIR 0 REV\n", (
-            "direction_invert=True: FWD must be sent as REV on wire")
-
-    def test_fwd_not_inverted_sends_fwd(self, monkeypatch):
-        """BMCU_DIR CHANNEL=0 DIR=FWD with direction_invert=False (default) sends 'DIR 0 FWD\\n'."""
-        feeder, serials = self._make_feeder_with_invert(
-            monkeypatch, ch_ids=(0,), invert_map={0: False})
-        ms = serials[0]
-
-        gcmd = MockGcmd({'CHANNEL': 0, 'DIR': 'FWD'})
-        feeder._cmd_dir(gcmd)
-        assert ms._written == b"DIR 0 FWD\n", (
-            "direction_invert=False: FWD must be sent as FWD on wire")
-
-    def test_rev_inverted_sends_fwd(self, monkeypatch):
-        """BMCU_DIR CHANNEL=0 DIR=REV with direction_invert=True sends 'DIR 0 FWD\\n'."""
-        feeder, serials = self._make_feeder_with_invert(
-            monkeypatch, ch_ids=(0,), invert_map={0: True})
-        ms = serials[0]
-
-        gcmd = MockGcmd({'CHANNEL': 0, 'DIR': 'REV'})
-        feeder._cmd_dir(gcmd)
-        assert ms._written == b"DIR 0 FWD\n", (
-            "direction_invert=True: REV must be sent as FWD on wire")
-
-    def test_status_dir_stored_raw(self, monkeypatch):
-        """STATUS dir=REV on channel with direction_invert=True stores 'REV' raw (no inversion)."""
-        feeder, serials = self._make_feeder_with_invert(
-            monkeypatch, ch_ids=(0,), invert_map={0: True})
-
-        # Inject a STATUS line with dir=REV directly
-        feeder._serial._lines = [
-            ('LINE',
-             'STATUS ok ch=0 ins=1 fil=1 mot=1 spd=50 dir=REV mm=0.0 mag=ok')
-        ]
-        feeder._poll_status(0.0)
-
-        assert feeder._channels[0].state['direction'] == 'REV', (
-            "STATUS dir= must be stored raw — direction_invert must not affect "
-            "the value written to ch.state['direction']")
-
-    def test_channel_direction_invert_config(self, monkeypatch):
-        """BmcuChannel parses direction_invert from config correctly."""
+    def test_direction_invert_accepted_as_deprecated(self, monkeypatch):
         from klippy.extras.bmcu_feeder import BmcuChannel
-
-        cfg_true = MockConfig(
+        ch = BmcuChannel(MockConfig(
             {'extruder': 'extruder', 'direction_invert': True},
-            name='bmcu_channel 0')
-        ch_true = BmcuChannel(cfg_true)
-        assert ch_true.direction_invert is True, (
-            "direction_invert: True must set ch.direction_invert = True")
-
-        cfg_default = MockConfig({'extruder': 'extruder'},
-                                  name='bmcu_channel 1')
-        ch_default = BmcuChannel(cfg_default)
-        assert ch_default.direction_invert is False, (
-            "Omitting direction_invert must default ch.direction_invert to False")
+            name='bmcu_channel 0'))
+        assert 'direction_invert' in ch._deprecated_present
+        assert not hasattr(ch, 'direction_invert')
 
 
 # ===========================================================================
@@ -771,8 +652,6 @@ class TestBmcuPolling:
         s = feeder._channels[0].state
         assert s['filament_present'] is True
         assert s['motor_running'] is True
-        assert s['speed'] == 50
-        assert s['direction'] == 'FWD'
         assert s['feed_mm'] == pytest.approx(142.5)
         assert s['mag_status'] == 'ok'
 
@@ -791,14 +670,10 @@ class TestBmcuPolling:
         s0 = feeder._channels[0].state
         assert s0['filament_present'] is True
         assert s0['motor_running'] is False
-        assert s0['speed'] == 0
-        assert s0['direction'] == 'FWD'
 
         s1 = feeder._channels[1].state
         assert s1['filament_present'] is False
         assert s1['motor_running'] is True
-        assert s1['speed'] == 75
-        assert s1['direction'] == 'REV'
         assert s1['feed_mm'] == pytest.approx(50.3)
 
     def test_poll_ignores_unconfigured(self, monkeypatch):
@@ -1866,8 +1741,6 @@ class TestBmcuGetStatus:
         assert 'filament_present' in ch0
         assert 'motor_running' in ch0
         assert 'feed_mm' in ch0
-        assert 'speed' in ch0
-        assert 'direction' in ch0
         assert 'mag_status' in ch0
         assert 'sensor_enabled' in ch0
 
@@ -1917,10 +1790,6 @@ class TestBmcuGetStatus:
             "motor_running must be bool, got %s" % type(ch['motor_running'])
         assert isinstance(ch['feed_mm'], float), \
             "feed_mm must be float, got %s" % type(ch['feed_mm'])
-        assert isinstance(ch['speed'], int), \
-            "speed must be int, got %s" % type(ch['speed'])
-        assert isinstance(ch['direction'], str), \
-            "direction must be str, got %s" % type(ch['direction'])
         assert isinstance(ch['sensor_enabled'], bool), \
             "sensor_enabled must be bool, got %s" % type(ch['sensor_enabled'])
 

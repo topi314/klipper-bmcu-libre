@@ -6,9 +6,6 @@ Subject: [PATCH 3/3] Klipper control of the feed assist and calibration
   which upstream only clears on a filament reload.
 - MC_libre_get_assist / MC_libre_pull_pct / MC_libre_latched: report the
   channel in use, the buffer slider position and the jam latch.
-- MC_libre_set_raw / MC_libre_get_raw: fixed-PWM override per channel that
-  bypasses the state machine, so the original fixed-speed RUN (now RAW,
-  with SPEED/DIR) still works while filament is loaded.
 - Buffer gestures (auto-unload, empty pull-out, hold-to-recalibrate) are
   off in the libre build so only Klipper commands move filament.
 - MC_PULL_calibration_load(): apply a stored slider calibration without
@@ -19,7 +16,7 @@ Applies on top of 0001 and 0002.
 ---
 --- a/src/Motion_control.cpp
 +++ b/src/Motion_control.cpp
-@@ -247,6 +247,20 @@
+@@ -247,6 +247,16 @@
  static constexpr uint64_t AUTO_UNLOAD_EMPTY_MS       = 1500ull;
  static constexpr float    AUTO_UNLOAD_PWM_PULL       = 850.0f;
  
@@ -29,10 +26,6 @@ Applies on top of 0001 and 0002.
 +// auto-unload gesture mid-print.
 +#ifdef UART_PROTOCOL_ENABLED
 +static constexpr bool kGestures = false;
-+// Raw PWM override per channel (UART "RAW" command), bypasses the
-+// motion state machine entirely.
-+static uint8_t g_libre_raw_on[4]  = {0, 0, 0, 0};
-+static int     g_libre_raw_pwm[4] = {0, 0, 0, 0};
 +#else
 +static constexpr bool kGestures = true;
 +#endif
@@ -40,24 +33,16 @@ Applies on top of 0001 and 0002.
  static uint8_t  auto_unload_arm[4]          = {0,0,0,0};
  static uint8_t  auto_unload_active[4]       = {0,0,0,0};
  static uint8_t  auto_unload_blocked[4]      = {0,0,0,0};
-@@ -2536,7 +2550,15 @@
+@@ -2536,7 +2546,7 @@
              continue;
          }
  
 -        if (!filament_channel_inserted[i] ||
-+#ifdef UART_PROTOCOL_ENABLED
-+        if (g_libre_raw_on[i])
-+        {
-+            Motion_control_set_PWM(i, g_libre_raw_pwm[i]);
-+            continue;
-+        }
-+#endif
-+
 +        if (!kGestures || !filament_channel_inserted[i] ||
              (!auto_unload_active[i] && MOTOR_CONTROL[i].motion != filament_motion_enum::filament_motion_pressure_ctrl_idle))
          {
              auto_unload_arm[i]          = 0u;
-@@ -2624,7 +2646,7 @@
+@@ -2624,7 +2634,7 @@
              }
          }
  
@@ -66,7 +51,7 @@ Applies on top of 0001 and 0002.
              filament_channel_inserted[i] &&
              (MC_ONLINE_key_stu[i] == 0u) &&
              (MC_PULL_pct_f[i] > 80.0f) &&
-@@ -2777,7 +2799,7 @@
+@@ -2777,7 +2787,7 @@
          }
      }
  
@@ -75,7 +60,7 @@ Applies on top of 0001 and 0002.
      {
          int pressed = -1;
  
-@@ -3122,3 +3144,67 @@
+@@ -3122,3 +3132,52 @@
  
      MOTOR_init();
  }
@@ -115,21 +100,6 @@ Applies on top of 0001 and 0002.
 +    return ams[motion_control_ams_num].now_filament_num;
 +}
 +
-+void MC_libre_set_raw(uint8_t ch, bool on, int pwm)
-+{
-+    if (ch >= kChCount) return;
-+    if (pwm >  PWM_lim) pwm =  PWM_lim;
-+    if (pwm < -PWM_lim) pwm = -PWM_lim;
-+    g_libre_raw_pwm[ch] = pwm;
-+    g_libre_raw_on[ch]  = on ? 1u : 0u;
-+    if (!on) Motion_control_set_PWM(ch, 0);
-+}
-+
-+bool MC_libre_get_raw(uint8_t ch)
-+{
-+    return (ch < kChCount) && (g_libre_raw_on[ch] != 0u);
-+}
-+
 +// 1 while the on_use stop latch holds the motor off (buffer below 40 %
 +// = jam, or 20 s of full push without the buffer recovering).
 +bool MC_libre_latched(uint8_t ch)
@@ -145,15 +115,13 @@ Applies on top of 0001 and 0002.
 +#endif
 --- a/src/Motion_control.h
 +++ b/src/Motion_control.h
-@@ -20,6 +20,15 @@
+@@ -20,6 +20,13 @@
  extern bool    filament_channel_inserted[4];
  extern uint8_t MC_ONLINE_key_stu[4];
  
 +#ifdef UART_PROTOCOL_ENABLED
 +void    MC_libre_set_assist(uint8_t ch);
 +uint8_t MC_libre_get_assist(void);
-+void    MC_libre_set_raw(uint8_t ch, bool on, int pwm);
-+bool    MC_libre_get_raw(uint8_t ch);
 +float   MC_libre_pull_pct(uint8_t ch);
 +bool    MC_libre_latched(uint8_t ch);
 +#endif

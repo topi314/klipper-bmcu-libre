@@ -7,20 +7,12 @@
  *   RUN <ch>   make <ch> the channel in use: the firmware's own pressure-
  *              controlled feed assist (on_use) feeds as fast as the toolhead
  *              pulls on the buffer. One channel per unit at a time.
- *   STOP <ch>  leave assist/raw mode on <ch>.
- *   RAW <ch>   fixed PWM from SPEED/DIR, bypassing the state machine -- what
- *              RUN did in the original protocol (manual loading, direction
- *              and wiring checks). STOP ends it.
- *   SPEED <ch> <pct> / DIR <ch> FWD|REV
- *              speed and direction for RAW; feed assist sets its own PWM.
+ *   STOP <ch>  take <ch> out of use (motor brakes).
  *   CALIBRATE  interactive buffer-slider sweep (LED-guided), stored in flash.
  *              ENABLE only loads a stored calibration and reports cal=0/1.
  *
  * Writing the PWM directly, as earlier versions did, is overwritten by the
  * state machine within one loop pass as soon as filament is present.
- *
- * PWM range: 0-999 (timer period=999). 1% speed = 9.99 ≈ 10 PWM counts.
- * Positive PWM = forward, negative PWM = reverse, 0 = coast/stop.
  */
 
 #include "uart_protocol.h"
@@ -69,11 +61,6 @@ static void led_set_ch(int ch, uint8_t r, uint8_t g, uint8_t b) {
 /* LED state tracking for flash/blink effects */
 static uint32_t led_last_update = 0;
 static bool     led_flash_on[4] = {false, false, false, false};
-
-/* ---------- module-level motor state ---------- */
-
-static int  motor_speed[4]   = {0, 0, 0, 0};
-static int  motor_dir[4]     = {1, 1, 1, 1};  /* +1=FWD, -1=REV */
 
 /* ---------- feed distance tracking state ---------- */
 
@@ -195,23 +182,10 @@ static int parse_channel(const char *s) {
     return -1;
 }
 
-/*
- * pct_to_pwm: convert 0-100 speed percentage to PWM counts (timer period=999).
- */
-static int pct_to_pwm(int pct) {
-    if (pct <= 0)   return 0;
-    if (pct >= 100) return 999;
-    return pct * 10;  /* 10 counts per percent; 100% = 1000 capped to 999 above */
-}
-
 /* ---------- STATUS response ---------- */
 
 static bool motor_is_active(int ch);
 
-/* Klipper-commanded feeding: assist (in use) or raw drive. */
-static bool channel_commanded(int ch) {
-    return (MC_libre_get_assist() == (uint8_t)ch) || MC_libre_get_raw((uint8_t)ch);
-}
 
 static void send_status_response(void) {
     /* Sensors are updated by Motion_control_run() in the main loop.
@@ -225,21 +199,16 @@ static void send_status_response(void) {
         /* live magnet status (not cached boot status — may change while running) */
         const char *mag = mag_status_str((int)MC_AS5600.magnet_stu[ch]);
 
-        /* direction string */
-        const char *dir_s = (motor_dir[ch] >= 0) ? "FWD" : "REV";
-
         int32_t mm10 = get_feed_mm_x10(ch);
         int32_t mm_whole = mm10 / 10;
         int32_t mm_frac  = (mm10 < 0 ? -mm10 : mm10) % 10;
 
         pos += snprintf(buf + pos, (int)sizeof(buf) - pos,
-            " ch=%d ins=%d fil=%d mot=%d spd=%d dir=%s mm=%ld.%ld mag=%s buf=%d drv=%d lat=%d",
+            " ch=%d ins=%d fil=%d mot=%d mm=%ld.%ld mag=%s buf=%d drv=%d lat=%d",
             ch,
             filament_channel_inserted[ch] ? 1 : 0,
             (int)MC_ONLINE_key_stu[ch],
-            channel_commanded(ch) ? 1 : 0,
-            motor_speed[ch],
-            dir_s,
+            (MC_libre_get_assist() == (uint8_t)ch) ? 1 : 0,
             (long)mm_whole, (long)mm_frac,
             mag,
             (int)(MC_libre_pull_pct((uint8_t)ch) + 0.5f),
@@ -262,8 +231,7 @@ static void cmd_run(const char *args) {
     }
 
     /* Feed assist: the motion state machine drives this channel from the
-       buffer position. Replaces any raw drive on it. */
-    MC_libre_set_raw((uint8_t)ch, false, 0);
+       buffer position. */
     MC_libre_set_assist((uint8_t)ch);
 
     char resp[32];
@@ -280,102 +248,11 @@ static void cmd_stop(const char *args) {
         return;
     }
 
-    MC_libre_set_raw((uint8_t)ch, false, 0);
     if (MC_libre_get_assist() == (uint8_t)ch)
         MC_libre_set_assist(0xFF);
 
     char resp[32];
     snprintf(resp, sizeof(resp), "STOP ok ch=%d\n", ch);
-    usart2_send_string(resp);
-}
-
-/* ---------- RAW command ---------- */
-
-static void cmd_raw(const char *args) {
-    int ch = parse_channel(args);
-    if (ch < 0) {
-        usart2_send_string("ERR invalid channel\n");
-        return;
-    }
-
-    if (motor_speed[ch] == 0) motor_speed[ch] = 50;
-    if (MC_libre_get_assist() == (uint8_t)ch)
-        MC_libre_set_assist(0xFF);
-    MC_libre_set_raw((uint8_t)ch, true, pct_to_pwm(motor_speed[ch]) * motor_dir[ch]);
-
-    char resp[32];
-    snprintf(resp, sizeof(resp), "RAW ok ch=%d\n", ch);
-    usart2_send_string(resp);
-}
-
-/* ---------- SPEED command ---------- */
-
-static void cmd_speed(const char *args) {
-    /* args: "<ch> <pct>" e.g. "0 75" */
-    int ch = parse_channel(args);
-    if (ch < 0) {
-        usart2_send_string("ERR invalid channel\n");
-        return;
-    }
-
-    /* skip past channel digit and expect a space */
-    if (args[1] != ' ') {
-        usart2_send_string("ERR invalid channel\n");
-        return;
-    }
-
-    int pct = atoi(args + 2);
-    if (pct < 0)   pct = 0;
-    if (pct > 100) pct = 100;
-
-    motor_speed[ch] = pct;
-
-    /* SPEED/DIR only affect RAW drive; assist sets its own PWM. */
-    if (MC_libre_get_raw((uint8_t)ch))
-        MC_libre_set_raw((uint8_t)ch, true, pct_to_pwm(pct) * motor_dir[ch]);
-
-    char resp[48];
-    snprintf(resp, sizeof(resp), "SPEED ok ch=%d spd=%d\n", ch, pct);
-    usart2_send_string(resp);
-}
-
-/* ---------- DIR command ---------- */
-
-static void cmd_dir(const char *args) {
-    /* args: "<ch> FWD" or "<ch> REV" */
-    int ch = parse_channel(args);
-    if (ch < 0) {
-        usart2_send_string("ERR invalid channel\n");
-        return;
-    }
-
-    if (args[1] != ' ') {
-        usart2_send_string("ERR invalid channel\n");
-        return;
-    }
-
-    const char *dir_str = args + 2;
-    int new_dir;
-    const char *dir_name;
-
-    if (strncmp(dir_str, "FWD", 3) == 0) {
-        new_dir  =  1;
-        dir_name = "FWD";
-    } else if (strncmp(dir_str, "REV", 3) == 0) {
-        new_dir  = -1;
-        dir_name = "REV";
-    } else {
-        usart2_send_string("ERR invalid direction\n");
-        return;
-    }
-
-    motor_dir[ch] = new_dir;
-
-    if (MC_libre_get_raw((uint8_t)ch))
-        MC_libre_set_raw((uint8_t)ch, true, pct_to_pwm(motor_speed[ch]) * motor_dir[ch]);
-
-    char resp[48];
-    snprintf(resp, sizeof(resp), "DIR ok ch=%d dir=%s\n", ch, dir_name);
     usart2_send_string(resp);
 }
 
@@ -525,11 +402,7 @@ static void cmd_enable(const char *args) {
    ENABLE). */
 static void cmd_calibrate(void) {
     MC_libre_set_assist(0xFF);
-    for (int ch = 0; ch < 4; ch++) {
-        MC_libre_set_raw((uint8_t)ch, false, 0);
-        Motion_control_set_PWM((uint8_t)ch, 0);
-        motor_speed[ch] = 0;
-    }
+    for (int ch = 0; ch < 4; ch++) Motion_control_set_PWM((uint8_t)ch, 0);
     IWDG->CTLR = 0xAAAA;
     MC_PULL_calibration_clear();
     MC_PULL_calibration_boot();
@@ -549,11 +422,7 @@ static void cmd_disable(const char *args) {
 
     /* Stop all motors */
     MC_libre_set_assist(0xFF);
-    for (int ch = 0; ch < 4; ch++) {
-        MC_libre_set_raw((uint8_t)ch, false, 0);
-        Motion_control_set_PWM((uint8_t)ch, 0);
-        motor_speed[ch] = 0;
-    }
+    for (int ch = 0; ch < 4; ch++) Motion_control_set_PWM((uint8_t)ch, 0);
 
     hw_enabled = false;
     led_last_update = time_ticks32();
@@ -579,15 +448,6 @@ static void dispatch_command(const char *line) {
     } else if (strncmp(line, "STOP ", 5) == 0) {
         if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
         cmd_stop(line + 5);
-    } else if (strncmp(line, "RAW ", 4) == 0) {
-        if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
-        cmd_raw(line + 4);
-    } else if (strncmp(line, "SPEED ", 6) == 0) {
-        if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
-        cmd_speed(line + 6);
-    } else if (strncmp(line, "DIR ", 4) == 0) {
-        if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
-        cmd_dir(line + 4);
     } else if (strncmp(line, "LED ", 4) == 0) {
         cmd_led(line + 4);
     } else if (strncmp(line, "LED", 3) == 0 && line[3] == '\0') {
