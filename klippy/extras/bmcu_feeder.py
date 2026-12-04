@@ -954,7 +954,7 @@ class BmcuRegistry:
         reg('BMCU_RUN', self._route('_cmd_run'),
             desc="Start BMCU feed assist on a channel: BMCU_RUN CHANNEL=0")
         reg('BMCU_STOP', self._route('_cmd_stop'),
-            desc="Stop BMCU feeder motor: BMCU_STOP CHANNEL=0")
+            desc="Stop BMCU feed assist on a channel: BMCU_STOP CHANNEL=0")
         reg('BMCU_RESET_FEED', self._cmd_reset_feed,
             desc="Reset BMCU feed distance counter: BMCU_RESET_FEED [CHANNEL=0]")
         reg('BMCU_STATUS', self._cmd_status,

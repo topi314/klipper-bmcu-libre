@@ -568,7 +568,7 @@ class TestBmcuGcodeCommands:
 
 
 # ===========================================================================
-# Phase 07 Plan 01 Task 1: direction_invert config option (DIR-INV-01..05)
+# direction_invert: deprecated, accepted and ignored
 # ===========================================================================
 
 class TestDirectionInvertDeprecated:

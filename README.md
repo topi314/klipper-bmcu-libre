@@ -98,7 +98,7 @@ The Klipper extra exposes the following gcode commands:
 
 | Command | Description |
 |---|---|
-| `BMCU_RUN CHANNEL=0` | Enable feeder on channel 0–3 |
+| `BMCU_RUN CHANNEL=0` | Start feed assist on channel 0–3 (follows the buffer) |
 | `BMCU_STOP CHANNEL=0` | Disable feeder on channel 0–3 |
 | `BMCU_STATUS` | Report per-channel filament presence and motion state |
 | `SET_BMCU_SENSOR CHANNEL=0 ENABLE=0` | Disable/enable runout detection for channel 0–3 |
@@ -107,7 +107,7 @@ Runout detection on any active channel triggers a configurable Klipper pause mac
 
 <img src="docs/images/bmcu-status-console.png" alt="Mainsail console showing BMCU_STATUS output: a per-channel table of filament presence, motor state, speed, direction, feed distance in mm, and magnet sensor health" width="420">
 
-*`BMCU_STATUS` in the Mainsail console. Per channel: filament presence, motor state, speed, direction, encoder feed distance, and magnet sensor health — `ok` here, or a fault when the AS5600 stops reporting.*
+*`BMCU_STATUS` in the Mainsail console (older screenshot: the speed and direction columns have since been replaced by a buffer column). Per channel: filament presence, motor state, encoder feed distance, magnet sensor health and buffer position.*
 
 ### Jam and blockage detection
 

@@ -69,10 +69,11 @@ def main():
     check("Contains ins=", "ins=" in r, r)
     check("Contains fil=", "fil=" in r, r)
     check("Contains mot=", "mot=" in r, r)
-    check("Contains spd=", "spd=" in r, r)
-    check("Contains dir=", "dir=" in r, r)
     check("Contains mm=", "mm=" in r, r)
     check("Contains mag=", "mag=" in r, r)
+    check("Contains buf=", "buf=" in r, r)
+    check("Contains drv=", "drv=" in r, r)
+    check("Contains lat=", "lat=" in r, r)
 
     # Print full STATUS for visual inspection
     print(f"  STATUS: {r}")
@@ -86,42 +87,20 @@ def main():
         r = send_recv(f"STOP {ch}")
         check(f"STOP {ch}", r == f"STOP ok ch={ch}", r)
 
-    # --- SPEED ---
-    print("\n=== SPEED ===")
-    r = send_recv("SPEED 0 75")
-    check("SPEED 0 75", "SPEED ok" in r and "spd=75" in r, r)
-    r = send_recv("SPEED 2 100")
-    check("SPEED 2 100", "SPEED ok" in r and "spd=100" in r, r)
-    r = send_recv("SPEED 0 0")
-    check("SPEED 0 0 (reset)", "SPEED ok" in r and "spd=0" in r, r)
-
-    # --- DIR ---
-    print("\n=== DIR ===")
-    r = send_recv("DIR 0 REV")
-    check("DIR 0 REV", "DIR ok" in r and "dir=REV" in r, r)
-    r = send_recv("DIR 0 FWD")
-    check("DIR 0 FWD", "DIR ok" in r and "dir=FWD" in r, r)
-
     # --- ERROR HANDLING ---
     print("\n=== ERROR HANDLING ===")
     r = send_recv("BOGUS")
     check("Unknown command → ERR", r.startswith("ERR"), r)
     r = send_recv("RUN 9")
     check("Invalid channel → ERR", r.startswith("ERR"), r)
-    r = send_recv("DIR 0 SIDEWAYS")
-    check("Invalid direction → ERR", r.startswith("ERR"), r)
 
     # --- MOTOR STATE IN STATUS ---
     print("\n=== MOTOR STATE IN STATUS ===")
-    send_recv("SPEED 1 50")
-    send_recv("DIR 1 REV")
     send_recv("RUN 1")
     time.sleep(0.3)
     r = send_recv("STATUS")
     check("ch=1 mot=1 after RUN", "ch=1" in r and "mot=1" in r, r)
     send_recv("STOP 1")
-    send_recv("SPEED 1 0")
-    send_recv("DIR 1 FWD")
 
     # --- DISABLE ---
     print("\n=== DISABLE ===")
