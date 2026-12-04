@@ -89,9 +89,9 @@ If you are upgrading from the pre-260821-e77 defaults and still have `min_comman
 
 #### Encoder faults
 
-A non-`ok` magnet status (`low`, `high`, `offline`, or any value other than `ok`/`unknown`), debounced over 3 consecutive polls (~1.5s at the default `poll_interval`), raises an `encoder_fault` event instead of a blockage and suspends stall evaluation until the magnet reads `ok` again. A dead AS5600 and a real jam otherwise produce byte-identical `feed_mm` output — reporting the fault distinctly means a broken sensor is never mistaken for (or reported as) filament jamming.
+A magnet status of `offline` (or any value other than `ok`/`low`/`high`/`unknown`), debounced over 3 consecutive polls (~1.5s at the default `poll_interval`), raises an `encoder_fault` event instead of a blockage and suspends stall evaluation until the encoder reports in again. A dead AS5600 and a real jam otherwise produce byte-identical `feed_mm` output — reporting the fault distinctly means a broken sensor is never mistaken for (or reported as) filament jamming.
 
-`unknown` — the module's own initial value before the first `STATUS ok` line arrives — is never treated as a fault.
+`unknown` — the module's own initial value before the first `STATUS ok` line arrives — is never treated as a fault. Neither are `low` and `high`: they are the AS5600's magnet-strength flags, stock BMCU 370C modules commonly report `low` on every channel while counting correctly, and treating them as faults would silently switch off stall detection.
 
 `pause_on_encoder_fault` defaults to `False`: losing sight of the filament is a loss of observability, not a detected failure, and stopping a good print to guard against a jam that may not exist is the more expensive mistake. Set it `True` per channel to stop the print rather than continue unwatched.
 
@@ -134,7 +134,7 @@ Status objects are available at `printer.bmcu_feeder.channels.N`:
 | `stall_min_rate_mms` | float | Implied minimum sustained extrusion rate (`min_commanded_mm / stall_timeout_s`) the detector can catch |
 | `seconds_since_movement` | float | Time since the encoder last showed confirmed movement |
 | `commanded_since_movement` | float | Forward mm commanded since the last confirmed movement |
-| `encoder_fault` | bool | True while the magnet status is faulted and stall evaluation is suspended |
+| `encoder_fault` | bool | True while the encoder is offline and stall evaluation is suspended |
 | `unit` | str | Owning unit name (`null` for the default `[bmcu_feeder]`) |
 | `index` | int | Physical connector (0–3) on that unit |
 

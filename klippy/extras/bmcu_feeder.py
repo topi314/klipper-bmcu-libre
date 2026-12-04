@@ -778,15 +778,19 @@ class BmcuFeeder:
         and what a channel reports before its first STATUS ok line, so it
         must never count as a fault (treating it as one would disable
         stall detection for every channel that has not yet reported in).
-        Anything else (low/high/offline/OFFLINE/...) is unhealthy; after
-        _MAG_FAULT_DEBOUNCE_POLLS consecutive unhealthy polls the channel
+        'low' and 'high' are healthy too: they are the AS5600 magnet-strength
+        flags (AGC out of range), the firmware still drives and counts with
+        them, and on real BMCU 370C modules every encoder reads 'low' while
+        tracking fine -- treating them as faults silently disabled stall
+        detection on every lane. Anything else (offline/OFFLINE/...) is
+        unhealthy; after _MAG_FAULT_DEBOUNCE_POLLS consecutive unhealthy polls the channel
         is marked faulted, which _stall_eligible folds into the single
         stall_eligible local so a dead encoder cannot masquerade as a jam.
         Lowercasing before comparison is defensive -- the firmware emits
         lowercase today, but the module must not depend on that.
         """
         mag = str(ch.state.get('mag_status', '')).strip().lower()
-        if mag in ('ok', 'unknown', ''):
+        if mag in ('ok', 'low', 'high', 'unknown', ''):
             ch._mag_fault_streak = 0
             if ch._mag_faulted:
                 ch._mag_faulted = False

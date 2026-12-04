@@ -1644,6 +1644,25 @@ class TestBmcuStallDetection:
         assert len(reactor.callbacks) == 0, \
             "further offline polls must not re-raise the fault"
 
+    def test_mag_low_and_high_are_healthy(self, monkeypatch):
+        """mag=low / mag=high are AS5600 magnet-strength flags, not a dead
+        encoder: real BMCU modules read 'low' on every lane while counting
+        fine, so they must never raise encoder_fault or mark the channel
+        faulted."""
+        feeder = self._make_feeder_with_channel(monkeypatch)
+        reactor = feeder.reactor
+        ch = feeder._channels[0]
+
+        self._poll(feeder, ch, commanded_pos=0.0, measured_mm=0.0)
+        reactor.callbacks.clear()
+        pos = 0.0
+        for mag in ('low', 'LOW', 'high', 'low', 'high', 'low'):
+            pos += 5.0
+            self._poll(feeder, ch, commanded_pos=pos, measured_mm=pos, mag=mag)
+        assert len(reactor.callbacks) == 0
+        assert ch._mag_faulted is False
+        assert ch._mag_fault_streak == 0
+
     def test_mag_offline_uppercase_faults_identically(self, monkeypatch):
         """mag=OFFLINE faults identically to mag=offline -- comparison is
         case-insensitive."""

@@ -116,7 +116,7 @@ After flashing, the LEDs should blink dim white once every 5 seconds (not enable
 screen /dev/serial/by-path/YOUR_PATH_HERE 115200
 
 # Type ENABLE and press Enter. You should see:
-# ENABLE ok fil=XXXX mag=ok/ok/ok/ok
+# ENABLE ok fil=XXXX mag=ok/ok/ok/ok cal=1
 
 # Type STATUS and press Enter. You should see output like:
 # STATUS ok ch=0 ins=1 fil=1 mot=0 spd=0 dir=FWD mm=0.0 mag=ok ch=1 ins=1 fil=0 ...
@@ -125,6 +125,37 @@ screen /dev/serial/by-path/YOUR_PATH_HERE 115200
 ```
 
 Replace `YOUR_PATH_HERE` with the full path from `ls /dev/serial/by-path/`.
+
+- `mag=` per channel is `ok`, `low`, `high` or `offline`. `low`/`high` are the AS5600's magnet-strength flags and are normal on stock BMCU 370C modules (all four often read `low`); the encoder still counts and the Klipper extra treats them as healthy. Only `offline` means the encoder is not answering.
+- `cal=0` means the buffer sliders are not calibrated — see [Calibrate the buffer sliders](#calibrate-the-buffer-sliders) below. **Every flash erases the calibration**, so expect `cal=0` after each reflash.
+- Opening the serial port reboots the BMCU (the CH340's control lines drive the BOOT/reset circuit). If you talk to it with your own script, keep RTS deasserted or the MCU stays in reset. Since this firmware version the motors are braked from boot; older builds left the driver inputs floating until `ENABLE`, which could spin a motor.
+
+## Calibrate the buffer sliders
+
+Feed assist regulates against the buffer slider position, and the firmware also uses the calibration to tell an empty slot from a loaded one. It is stored in flash and must be done once after **every** flash:
+
+1. Unload filament from **all four slots** — the calibration doubles as the empty-slot reference.
+2. With Klipper stopped (or after `BMCU_DISCONNECT`), open the serial terminal and send `ENABLE`, then `CALIBRATE`.
+3. The firmware walks the slots in turn, lighting each one. When a slot shows **blue**, push its slider fully **down**; when it shows **red**, push it fully **up**. The first direction you push becomes the low end, so follow the colours.
+4. The reply is `CALIBRATE ok` (or `CALIBRATE failed` — just run it again). The next `ENABLE` reports `cal=1`.
+
+The watchdog is fed throughout, so taking your time per slot is fine.
+
+## Power
+
+Feed the AMS connector's 24 V **directly from the PSU** (see [wiring.md](wiring.md)). Do not borrow a spare 24 V output on a toolboard or a USB/CAN adapter (for example an EBB "VOUT" pin): those are fused/routed for small loads, and four 370 motors starting together cause brown-outs that look like intermittent or one-directional motors.
+
+## Diagnostic commands
+
+The serial protocol has two low-level commands for hardware debugging. They require `ENABLE` first and are not used by the Klipper extra:
+
+| Command | Effect |
+|---|---|
+| `PWMRAW <ch> <a> <b>` | Write the two H-bridge PWM compare values (0–1000) of channel `ch` directly. `a>0,b=0` drives retract, `a=0,b>0` drives feed, `1000 1000` brakes. **Bypasses the encoder check and all feed-assist logic** — it keeps driving until `PWMRAW <ch> off`, `STOP <ch>` or `DISABLE`. |
+| `PWMRAW <ch> off` | Leave direct mode (brakes the channel) |
+| `PINS` | Sample the motor GPIO pins and print, per channel, the compare values, measured duty and pin config, plus the remap and timer registers — confirms the MCU actually outputs what was commanded |
+
+If a motor drives one way but only twitches the other way, check the gear train before the board: an over-tightened or misaligned module binds in one direction only. Open it, confirm the motor turns both ways with `PWMRAW`, then reassemble with the gears seated and fresh grease.
 
 ### LED status after ENABLE
 

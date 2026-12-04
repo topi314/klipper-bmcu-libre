@@ -32,10 +32,19 @@ like to add a licence so this can be simplified — please open an issue.
 
 | Path | Lines | Description |
 |---|---|---|
-| `src/uart_protocol.cpp` | 662 | The 8N1 ASCII command/response protocol on USART1 |
+| `src/uart_protocol.cpp` | 839 | The 8N1 ASCII command/response protocol on USART1 |
 | `src/uart_protocol.h` | 22 | Its public interface |
 | `patches/0001-…patch` | 59 | Call sites + `DISABLE_BAMBUBUS` guards in upstream files |
 | `patches/0002-…patch` | 15 | The `[env:bmcu_libre]` PlatformIO environment |
+| `patches/0003-…patch` | 139 | Feed-assist hooks (`RUN`/`STOP` drive the upstream pressure control), raw drive, slider readout |
+| `patches/0004-…patch` | 88 | Non-blocking calibration load for `ENABLE`; watchdog-fed interactive `CALIBRATE` |
+| `patches/0005-…patch` | 41 | `RUN` clears the jam latch; latch state exposed as `lat=` in `STATUS` |
+| `patches/0006-…patch` | 65 | `PWMRAW` direct H-bridge drive (diagnostic) |
+| `patches/0007-…patch` | 31 | `PWMRAW` skips the encoder check so it works with a module open |
+
+`uart_protocol_init()` also brakes all four motors at boot, before any command
+arrives, so a reboot (which every serial port open causes) cannot leave the
+driver inputs floating.
 
 ## Building
 

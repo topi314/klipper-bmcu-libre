@@ -694,6 +694,13 @@ void uart_protocol_init(void) {
     GPIO_InitTypeDef  g = {0};
     USART_InitTypeDef u = {0};
 
+    /* Brake the motors right away. Until ENABLE runs Motion_control_init()
+       the H-bridge inputs would otherwise float, and a floating input can
+       spin a motor after every reboot (opening the serial port reboots the
+       MCU). Both inputs high = brake, the same state STOP leaves behind. */
+    MC_PWM_init();
+    for (uint8_t ch = 0; ch < 4; ch++) Motion_control_set_PWM(ch, 0);
+
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_USART1 | RCC_APB2Periph_GPIOA, ENABLE);
 
     /* PA9 = USART1_TX (alt function push-pull) */
