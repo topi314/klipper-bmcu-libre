@@ -107,7 +107,7 @@ A magnet status of `offline` (or any value other than `ok`/`low`/`high`/`unknown
 | `BMCU_STOP CHANNEL=N` | Stop feed assist or raw drive on channel N |
 | `BMCU_ENABLE [UNIT=name]` | Send ENABLE to firmware (init hardware) |
 | `BMCU_DISCONNECT [UNIT=name]` | Disable firmware and release serial port for flashing |
-| `BMCU_CONNECT [UNIT=name]` | Reconnect serial port after flashing |
+| `BMCU_CONNECT [UNIT=name]` | Reconnect serial port after flashing, or after plugging in a unit that was missing at startup |
 | `BMCU_RESET_FEED` | Reset feed distance counter and the activity tracker (all channels or `CHANNEL=N`). Call this from `PRINT_START` so the opening purge starts from a clean slate |
 | `SET_BMCU_SENSOR CHANNEL=N ENABLE=0\|1 [QUIET=1]` | Disable/enable runout detection for channel N; `QUIET=1` skips the console confirmation |
 
@@ -167,7 +167,7 @@ index: 0
 extruder: extruder4
 ```
 
-`BMCU_RUN CHANNEL=4` then runs connector 0 of unit `b`. Commands without `CHANNEL` (`BMCU_STATUS`, `BMCU_RESET_FEED`, `BMCU_ENABLE`, `BMCU_CONNECT`, `BMCU_DISCONNECT`) act on every unit unless `UNIT=name` is given (`UNIT=default` selects the unnamed unit). All BMCUs share the CH340 VID:PID, so each `serial` must be a `/dev/serial/by-path/` entry for a fixed USB port. See `config/bmcu_multi_unit.cfg`.
+`BMCU_RUN CHANNEL=4` then runs connector 0 of unit `b`. Commands without `CHANNEL` (`BMCU_STATUS`, `BMCU_RESET_FEED`, `BMCU_ENABLE`, `BMCU_CONNECT`, `BMCU_DISCONNECT`) act on every unit unless `UNIT=name` is given (`UNIT=default` selects the unnamed unit). A unit whose port is missing or does not answer at startup is not fatal: Klipper starts with a console warning, that unit stays disconnected, and `BMCU_RUN`/`BMCU_STOP` on its channels only print a "disconnected" notice, so tool changes keep working. Run `BMCU_CONNECT` once it is plugged in. All BMCUs share the CH340 VID:PID, so each `serial` must be a `/dev/serial/by-path/` entry for a fixed USB port. See `config/bmcu_multi_unit.cfg`.
 
 ---
 

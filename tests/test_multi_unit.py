@@ -135,8 +135,9 @@ class TestMultiUnit:
         assert fs['b']._serial is None
         assert fs['a']._serial is not None
         run = printer.lookup_object('gcode')._commands['BMCU_RUN']
-        with pytest.raises(Exception):
-            run(MockGcmd({'CHANNEL': 4}))
+        gcmd = MockGcmd({'CHANNEL': 4})
+        run(gcmd)
+        assert "disconnected" in gcmd._responses[0]
 
     def test_duplicate_index_in_unit_rejected(self, monkeypatch):
         chans = {0: {'unit': 'a', 'index': 0}, 1: {'unit': 'a', 'index': 0}}
@@ -234,3 +235,44 @@ class TestFeedAssistFirmwareFields:
         st = printer.lookup_object('bmcu').get_status(0.)['channels']
         assert st['0']['buffer_pct'] is None
         assert st['0']['filament_present'] is True
+
+
+class TestMissingUnit:
+    """A unit whose port cannot be opened only warns: Klipper and the
+    other units keep running, and its channel commands are skipped."""
+
+    def _build_b_missing(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        orig_open = MockSerial.open
+
+        def open_or_fail(self):
+            if self.port == SER_B:
+                raise OSError(2, "No such file or directory")
+            return orig_open(self)
+
+        monkeypatch.setattr(MockSerial, 'open', open_or_fail, raising=False)
+        monkeypatch.setattr('klippy.extras.bmcu_feeder._time.sleep',
+                            lambda t: None)
+        _connect(printer)
+        return printer, fs
+
+    def test_missing_unit_warns_instead_of_failing(self, monkeypatch):
+        printer, fs = self._build_b_missing(monkeypatch)
+        assert fs['a']._serial is not None
+        assert fs['b']._serial is None
+        assert "cannot open" in fs['b']._connect_error
+        for cb in printer._event_handlers.get('klippy:ready', []):
+            cb()
+        assert fs['b']._poll_timer_handle is None
+        assert fs['a']._poll_timer_handle is not None
+
+    def test_commands_on_missing_unit_are_skipped(self, monkeypatch):
+        printer, fs = self._build_b_missing(monkeypatch)
+        sa = _serial_of(fs['a'])
+        sa._written = b""
+        gcode = printer.lookup_object('gcode')
+        gcmd = MockGcmd({'CHANNEL': 4})
+        gcode._commands['BMCU_RUN'](gcmd)
+        assert "disconnected" in gcmd._responses[0]
+        gcode._commands['BMCU_RUN'](MockGcmd({'CHANNEL': 1}))
+        assert sa._written == b"RUN 1\n"

@@ -303,6 +303,7 @@ class BmcuFeeder:
         self.baud = config.getint('baud', 115200)
         self.poll_interval = config.getfloat('poll_interval', 0.5, minval=0.1)
         self._serial = None
+        self._connect_error = None
         self._poll_timer_handle = None
         self._channels = {}      # global channel_id -> BmcuChannel
         self._by_index = {}      # physical connector 0-3 -> BmcuChannel
@@ -357,13 +358,21 @@ class BmcuFeeder:
                 "BMCU unit %s: no [bmcu_channel N] sections found in config"
                 % self._unit_label())
         self._register_sensor_commands()
-        # Open serial
+        # Open serial. A missing or silent unit is not fatal: Klipper (and
+        # the other units) keep running, this unit stays disconnected and
+        # its channel commands are skipped until BMCU_CONNECT succeeds.
+        self._connect_error = None
         try:
-            self._serial = BmcuSerial(self.serial_port, self.baud, self.reactor)
-            self._serial.connect()
+            serial_obj = BmcuSerial(self.serial_port, self.baud, self.reactor)
+            serial_obj.connect()
+            self._serial = serial_obj
         except Exception as e:
-            raise self.printer.config_error(
-                "BMCU: cannot open serial port %s: %s" % (self.serial_port, e))
+            self._serial = None
+            self._connect_error = (
+                "BMCU unit %s: cannot open %s (%s) -- running without it; "
+                "run BMCU_CONNECT once it is plugged in"
+                % (self._unit_label(), self.serial_port, e))
+            logging.warning(self._connect_error)
 
     def _handle_ready(self):
         """Resolve per-channel extruder objects, cache estimated_print_time,
@@ -423,6 +432,10 @@ class BmcuFeeder:
                         (ch.channel_id, rate))
                     logging.warning(msg)
                     self.gcode.respond_info(msg)
+        if self._serial is None:
+            if self._connect_error:
+                self.gcode.respond_info(self._connect_error)
+            return
         self._poll_timer_handle = self.reactor.register_timer(
             self._poll_status,
             self.reactor.monotonic() + self.poll_interval)
@@ -967,8 +980,11 @@ class BmcuRegistry:
                 gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
                 return
             if feeder._serial is None:
-                raise gcmd.error("BMCU unit %s is disconnected" %
-                                 feeder._unit_label())
+                # Warn and skip rather than error: tool-change macros call
+                # BMCU_RUN/BMCU_STOP, and a missing unit must not abort them.
+                gcmd.respond_info("BMCU unit %s is disconnected -- command "
+                                  "skipped" % feeder._unit_label())
+                return
             getattr(feeder, method)(gcmd)
         return handler
 
