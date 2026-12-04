@@ -91,7 +91,7 @@ The `bmcu_libre` environment — added by `firmware/patches/0002-platformio-bmcu
 |------|-------|--------|
 | `BMCU_LIBRE` | `1` | Enables libre firmware mode |
 | `UART_BAUD` | `115200` | Sets UART baud rate for Klipper communication |
-| `UART_PROTOCOL_ENABLED` | `1` | Enables the STATUS/RUN/STOP/SPEED/DIR protocol |
+| `UART_PROTOCOL_ENABLED` | `1` | Enables the STATUS/RUN/STOP/CALIBRATE protocol |
 | `DISABLE_BAMBUBUS` | `1` | Disables the BambuBus protocol (not needed for Klipper) |
 
 ## Flashing while Klipper is running
@@ -119,7 +119,7 @@ screen /dev/serial/by-path/YOUR_PATH_HERE 115200
 # ENABLE ok fil=XXXX mag=ok/ok/ok/ok cal=1
 
 # Type STATUS and press Enter. You should see output like:
-# STATUS ok ch=0 ins=1 fil=1 mot=0 spd=0 dir=FWD mm=0.0 mag=ok ch=1 ins=1 fil=0 ...
+# STATUS ok ch=0 ins=1 fil=1 mot=0 mm=0.0 mag=ok buf=50 drv=0 lat=0 ch=1 ins=1 fil=0 ...
 
 # Press Ctrl-A then K to exit screen.
 ```
@@ -145,30 +145,9 @@ The watchdog is fed throughout, so taking your time per slot is fine.
 
 Feed the AMS connector's 24 V **directly from the PSU** (see [wiring.md](wiring.md)). Do not borrow a spare 24 V output on a toolboard or a USB/CAN adapter (for example an EBB "VOUT" pin): those are fused/routed for small loads, and four 370 motors starting together cause brown-outs that look like intermittent or one-directional motors.
 
-## Diagnostic commands
+## Troubleshooting motors
 
-The serial protocol has two low-level commands for hardware debugging. They require `ENABLE` first and are not used by the Klipper extra:
-
-| Command | Effect |
-|---|---|
-| `PWMRAW <ch> <a> <b>` | Write the two H-bridge PWM compare values (0–1000) of channel `ch` directly. `a>0,b=0` drives retract, `a=0,b>0` drives feed, `1000 1000` brakes. **Bypasses the encoder check and all feed-assist logic** — it keeps driving until `PWMRAW <ch> off`, `STOP <ch>` or `DISABLE`. |
-| `PWMRAW <ch> off` | Leave direct mode (brakes the channel) |
-| `PINS` | Sample the motor GPIO pins and print, per channel, the compare values, measured duty and pin config, plus the remap and timer registers — confirms the MCU actually outputs what was commanded |
-
-If a motor drives one way but only twitches the other way, check the gear train before the board: an over-tightened or misaligned module binds in one direction only. Open it, confirm the motor turns both ways with `PWMRAW`, then reassemble with the gears seated and fresh grease.
-
-### LED status after ENABLE
-
-| LED Colour | Meaning |
-|------------|---------|
-| Dim white blink (every 5s) | Not enabled (waiting for ENABLE command) |
-| Solid green | Filament present |
-| Solid red | Filament absent |
-| Flashing white | Motor feeding |
-
-<img src="images/bmcu-channel-leds.jpg" alt="Close view of a BMCU 370C's four channels after ENABLE: three channels showing solid red for filament absent and one showing solid green for filament present, with the channel numbers 4/3/2/1 moulded into the housings" width="420">
-
-*An enabled BMCU: three channels solid red (filament absent), one solid green (filament present). The channel numbers moulded into the housings run 1–4, while the Klipper gcode commands are zero-indexed (`CHANNEL=0`–`3`) — load one channel at a time and check `BMCU_STATUS` to confirm which housing maps to which index on your unit.*
+If a motor drives one way but only twitches the other way, check the gear train before the board: an over-tightened or misaligned module binds in one direction only. Open it, check that the gears turn freely both ways, then reassemble with the gears seated, screws snug (not tight) and fresh grease.
 
 ## Remote flashing (dev machine to Pi)
 

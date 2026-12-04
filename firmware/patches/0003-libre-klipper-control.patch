@@ -1,0 +1,219 @@
+Subject: [PATCH 3/3] Klipper control of the feed assist and calibration
+
+- MC_libre_set_assist(): put a channel into the firmware's own pressure-
+  controlled feed assist (on_use), the way the printer bus does when a
+  filament is selected. A (re)selection clears the on_use jam latch,
+  which upstream only clears on a filament reload.
+- MC_libre_get_assist / MC_libre_pull_pct / MC_libre_latched: report the
+  channel in use, the buffer slider position and the jam latch.
+- Buffer gestures (auto-unload, empty pull-out, hold-to-recalibrate) are
+  off in the libre build so only Klipper commands move filament.
+- MC_PULL_calibration_load(): apply a stored slider calibration without
+  ever starting the interactive sweep, so ENABLE cannot block. The sweep
+  (UART CALIBRATE) feeds the watchdog while it waits for the user.
+
+Applies on top of 0001 and 0002.
+---
+--- a/src/Motion_control.cpp
++++ b/src/Motion_control.cpp
+@@ -247,6 +247,16 @@
+ static constexpr uint64_t AUTO_UNLOAD_EMPTY_MS       = 1500ull;
+ static constexpr float    AUTO_UNLOAD_PWM_PULL       = 850.0f;
+ 
++// Buffer gestures (pull-and-release auto-unload, pull-out on an empty
++// channel, hold-to-recalibrate). In the libre/Klipper build only Klipper
++// commands may move filament: a toolhead retraction can mimic the
++// auto-unload gesture mid-print.
++#ifdef UART_PROTOCOL_ENABLED
++static constexpr bool kGestures = false;
++#else
++static constexpr bool kGestures = true;
++#endif
++
+ static uint8_t  auto_unload_arm[4]          = {0,0,0,0};
+ static uint8_t  auto_unload_active[4]       = {0,0,0,0};
+ static uint8_t  auto_unload_blocked[4]      = {0,0,0,0};
+@@ -2536,7 +2546,7 @@
+             continue;
+         }
+ 
+-        if (!filament_channel_inserted[i] ||
++        if (!kGestures || !filament_channel_inserted[i] ||
+             (!auto_unload_active[i] && MOTOR_CONTROL[i].motion != filament_motion_enum::filament_motion_pressure_ctrl_idle))
+         {
+             auto_unload_arm[i]          = 0u;
+@@ -2624,7 +2634,7 @@
+             }
+         }
+ 
+-        const bool manual_empty_pull =
++        const bool manual_empty_pull = kGestures &&
+             filament_channel_inserted[i] &&
+             (MC_ONLINE_key_stu[i] == 0u) &&
+             (MC_PULL_pct_f[i] > 80.0f) &&
+@@ -2777,7 +2787,7 @@
+         }
+     }
+ 
+-    if ((error <= 0) && all_no_filament())
++    if (kGestures && (error <= 0) && all_no_filament())
+     {
+         int pressed = -1;
+ 
+@@ -3122,3 +3132,52 @@
+ 
+     MOTOR_init();
+ }
++
++#ifdef UART_PROTOCOL_ENABLED
++// ===== libre/Klipper control API (used by uart_protocol.cpp) =====
++
++// Make `ch` the channel in use, so the motion state machine runs its
++// pressure-controlled feed assist on it (what the printer bus does when a
++// filament is selected). ch >= kChCount: no channel in use.
++void MC_libre_set_assist(uint8_t ch)
++{
++    auto &A = ams[motion_control_ams_num];
++    for (uint8_t i = 0; i < kChCount; i++)
++    {
++        A.filament[i].motion = _filament_motion::idle;
++        // A (re)selection from Klipper clears the on_use stop/jam latch,
++        // which upstream only clears on a filament reload.
++        g_on_use_low_latch[i] = 0u;
++        g_on_use_jam_latch[i] = 0u;
++        g_on_use_hi_pwm_us[i] = 0u;
++    }
++
++    if (ch < kChCount)
++    {
++        A.now_filament_num = ch;
++        A.filament[ch].motion = _filament_motion::on_use;
++    }
++    else
++    {
++        A.now_filament_num = 0xFF;
++    }
++}
++
++uint8_t MC_libre_get_assist(void)
++{
++    return ams[motion_control_ams_num].now_filament_num;
++}
++
++// 1 while the on_use stop latch holds the motor off (buffer below 40 %
++// = jam, or 20 s of full push without the buffer recovering).
++bool MC_libre_latched(uint8_t ch)
++{
++    return (ch < kChCount) && (g_on_use_low_latch[ch] != 0u);
++}
++
++// Buffer slider position, 0-100 % (50 = neutral).
++float MC_libre_pull_pct(uint8_t ch)
++{
++    return (ch < kChCount) ? MC_PULL_pct_f[ch] : 0.0f;
++}
++#endif
+--- a/src/Motion_control.h
++++ b/src/Motion_control.h
+@@ -20,6 +20,13 @@
+ extern bool    filament_channel_inserted[4];
+ extern uint8_t MC_ONLINE_key_stu[4];
+ 
++#ifdef UART_PROTOCOL_ENABLED
++void    MC_libre_set_assist(uint8_t ch);
++uint8_t MC_libre_get_assist(void);
++float   MC_libre_pull_pct(uint8_t ch);
++bool    MC_libre_latched(uint8_t ch);
++#endif
++
+ // platformio.ini: -DBAMBU_BUS_AMS_NUM
+ #ifndef BAMBU_BUS_AMS_NUM
+ #define BAMBU_BUS_AMS_NUM 0
+--- a/src/MC_PULL_calibration.cpp
++++ b/src/MC_PULL_calibration.cpp
+@@ -7,6 +7,15 @@
+ #include "app_api.h"
+ #include <math.h>
+ 
++#ifdef UART_PROTOCOL_ENABLED
++#include "ch32v20x_iwdg.h"
++/* The interactive sweep waits up to 30 s per slider; keep the ~8 s
++   watchdog fed so it cannot reset the MCU mid-calibration. */
++#define CAL_WDT_FEED() (IWDG->CTLR = 0xAAAA)
++#else
++#define CAL_WDT_FEED() ((void)0)
++#endif
++
+ extern void RGB_update();
+ 
+ static inline float adc_pull_raw_ch(int ch, const float *v8)
+@@ -173,7 +182,7 @@
+             }
+         }
+ 
+-        delay(15);
++        delay(15); CAL_WDT_FEED();
+     }
+ 
+     out_best_norm = center_v;
+@@ -254,7 +263,7 @@
+             }
+         }
+ 
+-        delay(15);
++        delay(15); CAL_WDT_FEED();
+     }
+ 
+     out_best_norm = center_v;
+@@ -334,7 +343,7 @@
+         for (int ch = 0; ch < 4; ch++)
+             MC_PULL_ONLINE_RGB_set(ch, on ? 0x10 : 0, on ? 0x10 : 0, 0x00);
+         RGB_update();
+-        delay(15);
++        delay(15); CAL_WDT_FEED();
+     }
+ 
+     float center_raw[4] = {1.65f, 1.65f, 1.65f, 1.65f};
+@@ -409,4 +418,27 @@
+     else    blink_all(0x10, 0x00, 0x00, 2, 260, 260);
+ 
+     delay(200);
+-}
+\ No newline at end of file
++}
++
++#ifdef UART_PROTOCOL_ENABLED
++/* Non-blocking variant for the UART ENABLE handshake: apply the stored
++   slider calibration if there is one, never start the interactive sweep.
++   Returns false when nothing is stored (run CALIBRATE once). */
++bool MC_PULL_calibration_load()
++{
++    for (int i = 0; i < 6; i++) { ADC_DMA_poll(); delay(20); }
++    MC_PULL_detect_channels_inserted();
++
++    float offs[4], vmin[4], vmax[4];
++    int8_t pol[4];
++    if (!Flash_MC_PULL_cal_read(offs, vmin, vmax, pol)) return false;
++    for (int ch = 0; ch < 4; ch++)
++    {
++        MC_PULL_V_OFFSET[ch] = offs[ch];
++        MC_PULL_V_MIN[ch]    = vmin[ch];
++        MC_PULL_V_MAX[ch]    = vmax[ch];
++        MC_PULL_POLARITY[ch] = (pol[ch] < 0) ? -1 : 1;
++    }
++    return true;
++}
++#endif
+--- a/src/MC_PULL_calibration.h
++++ b/src/MC_PULL_calibration.h
+@@ -1,4 +1,8 @@
+ #pragma once
+ 
+ void MC_PULL_calibration_boot();
+-void MC_PULL_calibration_clear();
+\ No newline at end of file
++void MC_PULL_calibration_clear();
++
++#ifdef UART_PROTOCOL_ENABLED
++bool MC_PULL_calibration_load();
++#endif

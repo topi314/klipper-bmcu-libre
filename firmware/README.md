@@ -32,15 +32,11 @@ like to add a licence so this can be simplified — please open an issue.
 
 | Path | Lines | Description |
 |---|---|---|
-| `src/uart_protocol.cpp` | 839 | The 8N1 ASCII command/response protocol on USART1 |
+| `src/uart_protocol.cpp` | 608 | The 8N1 ASCII command/response protocol on USART1 |
 | `src/uart_protocol.h` | 22 | Its public interface |
 | `patches/0001-…patch` | 59 | Call sites + `DISABLE_BAMBUBUS` guards in upstream files |
 | `patches/0002-…patch` | 15 | The `[env:bmcu_libre]` PlatformIO environment |
-| `patches/0003-…patch` | 139 | Feed-assist hooks (`RUN`/`STOP` drive the upstream pressure control), raw drive, slider readout |
-| `patches/0004-…patch` | 88 | Non-blocking calibration load for `ENABLE`; watchdog-fed interactive `CALIBRATE` |
-| `patches/0005-…patch` | 41 | `RUN` clears the jam latch; latch state exposed as `lat=` in `STATUS` |
-| `patches/0006-…patch` | 65 | `PWMRAW` direct H-bridge drive (diagnostic) |
-| `patches/0007-…patch` | 31 | `PWMRAW` skips the encoder check so it works with a module open |
+| `patches/0003-…patch` | 219 | Feed-assist hooks for `RUN`/`STOP` (clears the jam latch on `RUN`), buffer/latch readout, gestures off, non-blocking calibration load, watchdog-fed `CALIBRATE` |
 
 `uart_protocol_init()` also brakes all four motors at boot, before any command
 arrives, so a reboot (which every serial port open causes) cannot leave the
@@ -75,8 +71,9 @@ See [../docs/flashing.md](../docs/flashing.md) for flashing the result.
 
 `RUN <ch>` makes `<ch>` the channel in use, the same as the printer bus does when a filament is selected. The upstream motion state machine then runs its pressure-controlled feed assist on it: the motor feeds as fast as the toolhead pulls on the buffer. The state machine owns the PWM of every channel that has filament, so writing the PWM directly (as earlier versions of `RUN` did) is overwritten within one loop pass.
 
-- `RAW <ch>` drives a fixed PWM from `SPEED`/`DIR`, bypassing the state machine, for bench tests. `STOP <ch>` ends assist or raw drive.
-- `STATUS` adds `buf=` (buffer slider 0-100 %, 50 = neutral) and `drv=` (motor powered) per channel.
+- `STOP <ch>` takes the channel out of use; the motor brakes. `RUN` on a channel clears the on_use jam latch, which upstream only clears on a filament reload.
+- There is no fixed-speed drive: the upstream `SPEED`/`DIR` commands and the bench-test `RAW` drive were removed, since feed assist learns each motor's direction and sets its own PWM.
+- `STATUS` adds `buf=` (buffer slider 0-100 %, 50 = neutral), `drv=` (motor powered) and `lat=` (jam latch holding the motor off) per channel. The old `spd=`/`dir=` fields are gone.
 - The buffer gestures (pull-and-release auto-unload, empty pull-out, hold-to-recalibrate) are off in this build: a toolhead retraction can mimic the auto-unload gesture mid-print.
-- `ENABLE` now loads the buffer calibration, or measures the slider rest positions on the first boot after a full flash erase. Don't touch the sliders while Klipper connects for the first time.
+- `ENABLE` only loads a stored buffer calibration and reports `cal=0/1`; it never starts the interactive sweep. Run `CALIBRATE` once after every flash (see [../docs/flashing.md](../docs/flashing.md#calibrate-the-buffer-sliders)).
 - On the first `ENABLE` with 24V present, each motor runs briefly so the firmware learns its direction, then saves it.

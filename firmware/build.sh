@@ -9,7 +9,7 @@
 # discard local work.
 #
 #   firmware/upstream/   pinned submodule -- jarczakpawel/BMCU-C-PJARCZAK
-#   firmware/patches/    our changes to upstream files (74 lines)
+#   firmware/patches/    our changes to upstream files
 #   firmware/src/        our own sources (uart_protocol.*)
 #   firmware/build/      assembled tree, generated -- gitignored
 #
