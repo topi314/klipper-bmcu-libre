@@ -57,6 +57,9 @@ class BmcuSerial:
         self._fd_handle = None
         self._buf = b""
         self._lines = []   # (kind, content) tuples — drained by get_lines()
+        # Set once a read or write fails (USB unplugged or reset). The port
+        # is then dead: it stays unwatched and send() does nothing.
+        self.failed = False
 
     def connect(self):
         """Open serial port, wait for BOOT, send ENABLE, and register fd with reactor."""
@@ -114,21 +117,42 @@ class BmcuSerial:
             self._reactor.unregister_fd(self._fd_handle)
             self._fd_handle = None
         if self._serial is not None and self._serial.is_open:
-            self._serial.close()
+            try:
+                self._serial.close()
+            except (OSError, serial.SerialException):
+                pass  # the device is already gone
         self._serial = None
         logger.info("BMCU: serial disconnected")
 
+    def _fail(self, msg):
+        """Mark the port dead and stop watching its fd.
+
+        A vanished USB device keeps its fd readable (POLLHUP), so leaving it
+        registered makes the reactor call _handle_rx in a tight loop and
+        starves the rest of Klipper. Report the error only once."""
+        if self._fd_handle is not None:
+            self._reactor.unregister_fd(self._fd_handle)
+            self._fd_handle = None
+        if not self.failed:
+            self.failed = True
+            self._lines.append(('ERROR', msg))
+
     def send(self, line: str):
         """Write an ASCII line to the serial port."""
+        if self.failed:
+            return
         if self._serial is not None and self._serial.is_open:
-            self._serial.write(line.encode('ascii'))
+            try:
+                self._serial.write(line.encode('ascii'))
+            except (OSError, serial.SerialException) as e:
+                self._fail(str(e))
 
     def _handle_rx(self, eventtime):
         """Reactor fd callback — reads available bytes and assembles lines."""
         try:
             data = self._serial.read(256)
         except (OSError, serial.SerialException) as e:
-            self._lines.append(('ERROR', str(e)))
+            self._fail(str(e))
             return
         self._buf += data
         while b'\n' in self._buf:
@@ -580,13 +604,35 @@ class BmcuFeeder:
 
     def _poll_status(self, eventtime):
         """Reactor timer callback — drain queued lines, send STATUS query, reschedule."""
+        self._drain_lines()
+        self._serial.send("STATUS\n")
+        if self._serial.failed:
+            self._drain_lines()  # report a failed STATUS write
+            self._drop_failed_serial()
+            return self.reactor.NEVER
+        return eventtime + self.poll_interval
+
+    def _drain_lines(self):
         for kind, content in self._serial.get_lines():
             if kind == 'ERROR':
                 self._handle_serial_error(content)
             elif content.startswith('STATUS ok'):
                 self._dispatch_status_line(content)
-        self._serial.send("STATUS\n")
-        return eventtime + self.poll_interval
+
+    def _drop_failed_serial(self):
+        """Mark this unit disconnected after its port died, so channel
+        commands are skipped until BMCU_CONNECT reopens it."""
+        if self._poll_timer_handle is not None:
+            self.reactor.unregister_timer(self._poll_timer_handle)
+            self._poll_timer_handle = None
+        self._serial.disconnect()
+        self._serial = None
+        msg = ("BMCU unit %s: serial port lost -- unit disconnected; run "
+               "BMCU_CONNECT%s once it is back"
+               % (self._unit_label(),
+                  "" if self.unit is None else " UNIT=%s" % self.unit))
+        logging.warning(msg)
+        self.gcode.respond_info(msg)
 
     def _dispatch_status_line(self, line):
         """Parse a STATUS ok response and update per-channel state dicts."""

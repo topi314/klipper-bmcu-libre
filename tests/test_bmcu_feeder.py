@@ -132,6 +132,53 @@ class TestBmcuSerial:
         assert kind == 'ERROR'
         assert 'device disconnected' in msg
 
+    def test_serial_error_stops_fd_watch(self, monkeypatch):
+        """A read error unregisters the fd so the reactor cannot spin on a
+        dead port, and is reported only once."""
+        created = []
+
+        def mock_serial_cls():
+            ms = MockSerial()
+            created.append(ms)
+            return ms
+
+        monkeypatch.setattr('klippy.extras.bmcu_feeder.serial.Serial', mock_serial_cls)
+        reactor = MockReactor()
+        s = BmcuSerial('/dev/ttyUSB0', 115200, reactor)
+        s.connect()
+        created[0]._raise_on_read = OSError("device disconnected")
+        s._handle_rx(0.0)
+        s._handle_rx(0.0)
+
+        assert s.failed
+        assert reactor.registered_fds == []
+        assert s.get_lines() == [('ERROR', 'device disconnected')]
+
+    def test_serial_write_error(self, monkeypatch):
+        """A write error marks the port failed instead of raising."""
+        created = []
+
+        def mock_serial_cls():
+            ms = MockSerial()
+            created.append(ms)
+            return ms
+
+        monkeypatch.setattr('klippy.extras.bmcu_feeder.serial.Serial', mock_serial_cls)
+        reactor = MockReactor()
+        s = BmcuSerial('/dev/ttyUSB0', 115200, reactor)
+        s.connect()
+
+        def boom(data):
+            raise OSError(5, "Input/output error")
+        created[0].write = boom
+        s.send("STATUS\n")
+        s.send("STATUS\n")
+
+        assert s.failed
+        assert reactor.registered_fds == []
+        lines = s.get_lines()
+        assert len(lines) == 1 and lines[0][0] == 'ERROR'
+
     def test_serial_disconnect(self, monkeypatch):
         """disconnect() unregisters the fd handle and closes the serial port."""
         created = []
@@ -1829,6 +1876,41 @@ class TestBmcuGetStatus:
         assert len(log_calls) == 1, "logging.error must be called once"
         assert "BMCU serial error: device disconnected" in log_calls[0], \
             "log message must contain 'BMCU serial error: device disconnected'"
+
+    def test_poll_drops_failed_serial(self, monkeypatch):
+        """Once the port fails, the poll timer reports the error, marks the
+        unit disconnected and stops rescheduling itself."""
+        feeder, serials = self._make_feeder_with_channels(monkeypatch)
+        reactor = feeder.reactor
+        feeder._poll_timer_handle = reactor.register_timer(
+            feeder._poll_status, 0.0)
+        errors = []
+        monkeypatch.setattr('klippy.extras.bmcu_feeder.logging.error',
+                            lambda msg, *a: errors.append(msg))
+        serials[0]._raise_on_read = OSError("device disconnected")
+        feeder._serial._handle_rx(0.0)
+
+        result = feeder._poll_status(1.0)
+
+        assert result == reactor.NEVER
+        assert feeder._serial is None
+        assert feeder._poll_timer_handle is None
+        assert reactor.registered_fds == []
+        assert feeder.get_status(0.0)['connected'] is False
+        assert len(errors) == 1
+
+    def test_poll_write_error_drops_serial(self, monkeypatch):
+        """A failing STATUS write disconnects the unit instead of raising."""
+        feeder, serials = self._make_feeder_with_channels(monkeypatch)
+        monkeypatch.setattr('klippy.extras.bmcu_feeder.logging.error',
+                            lambda *a, **k: None)
+
+        def boom(data):
+            raise OSError(5, "Input/output error")
+        serials[0].write = boom
+
+        assert feeder._poll_status(1.0) == feeder.reactor.NEVER
+        assert feeder._serial is None
 
     def test_serial_error_triggers_runout(self, monkeypatch):
         """When _handle_serial_error called and channel has motor_running=True + sensor_enabled=True,
