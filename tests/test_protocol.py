@@ -91,6 +91,11 @@ class BMCUTester:
         self.assert_true("STOP ok", resp.startswith("STOP ok"), resp)
         self.assert_true("STOP ch=0", "ch=0" in resp, resp)
 
+        resp = self.send_recv("RAW 0 30 FEED")
+        self.assert_true("RAW ok", resp == "RAW ok ch=0 spd=30 dir=FEED", resp)
+        resp = self.send_recv("STOP 0")
+        self.assert_true("STOP after RAW", resp.startswith("STOP ok"), resp)
+
     def test_motor_state(self):
         """FW-06: Motor state reflected in STATUS."""
         print("\n[test_motor_state] FW-06")

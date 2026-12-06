@@ -7,7 +7,11 @@
  *   RUN <ch>   make <ch> the channel in use: the firmware's own pressure-
  *              controlled feed assist (on_use) feeds as fast as the toolhead
  *              pulls on the buffer. One channel per unit at a time.
- *   STOP <ch>  take <ch> out of use (motor brakes).
+ *   STOP <ch>  end feed assist or raw drive on <ch> (motor brakes).
+ *   RAW <ch> [pct] [FEED|RETRACT]
+ *              fixed speed (0-100 %, default 50) and direction (default
+ *              FEED), bypassing the state machine; works on empty slots.
+ *              FEED uses the learned motor direction. STOP ends it.
  *   CALIBRATE  interactive buffer-slider sweep (LED-guided), stored in flash.
  *              ENABLE only loads a stored calibration and reports cal=0/1.
  *
@@ -186,6 +190,11 @@ static int parse_channel(const char *s) {
 
 static bool motor_is_active(int ch);
 
+/* Klipper-commanded drive: feed assist (in use) or raw. */
+static bool channel_commanded(int ch) {
+    return (MC_libre_get_assist() == (uint8_t)ch) || MC_libre_get_raw((uint8_t)ch);
+}
+
 
 static void send_status_response(void) {
     /* Sensors are updated by Motion_control_run() in the main loop.
@@ -208,7 +217,7 @@ static void send_status_response(void) {
             ch,
             filament_channel_inserted[ch] ? 1 : 0,
             (int)MC_ONLINE_key_stu[ch],
-            (MC_libre_get_assist() == (uint8_t)ch) ? 1 : 0,
+            channel_commanded(ch) ? 1 : 0,
             (long)mm_whole, (long)mm_frac,
             mag,
             (int)(MC_libre_pull_pct((uint8_t)ch) + 0.5f),
@@ -231,7 +240,8 @@ static void cmd_run(const char *args) {
     }
 
     /* Feed assist: the motion state machine drives this channel from the
-       buffer position. */
+       buffer position. Replaces any raw drive on it. */
+    MC_libre_set_raw((uint8_t)ch, false, 0);
     MC_libre_set_assist((uint8_t)ch);
 
     char resp[32];
@@ -248,11 +258,51 @@ static void cmd_stop(const char *args) {
         return;
     }
 
+    MC_libre_set_raw((uint8_t)ch, false, 0);
     if (MC_libre_get_assist() == (uint8_t)ch)
         MC_libre_set_assist(0xFF);
 
     char resp[32];
     snprintf(resp, sizeof(resp), "STOP ok ch=%d\n", ch);
+    usart2_send_string(resp);
+}
+
+/* ---------- RAW command ---------- */
+
+/* RAW <ch> [pct] [FEED|RETRACT] -- fixed-speed drive until STOP. */
+static void cmd_raw(const char *args) {
+    int ch = parse_channel(args);
+    if (ch < 0 || (args[1] != '\0' && args[1] != ' ')) {
+        usart2_send_string("ERR invalid channel\n");
+        return;
+    }
+    const char *p = args + 1;
+    while (*p == ' ') p++;
+
+    int pct = 50;
+    if (*p >= '0' && *p <= '9') {
+        pct = atoi(p);
+        while (*p >= '0' && *p <= '9') p++;
+        while (*p == ' ') p++;
+    }
+    if (pct > 100) pct = 100;
+
+    int sign = 1;
+    const char *dir_name = "FEED";
+    if (strncmp(p, "RETRACT", 7) == 0) {
+        sign = -1;
+        dir_name = "RETRACT";
+    } else if (*p != '\0' && strncmp(p, "FEED", 4) != 0) {
+        usart2_send_string("ERR invalid direction\n");
+        return;
+    }
+
+    if (MC_libre_get_assist() == (uint8_t)ch)
+        MC_libre_set_assist(0xFF);
+    MC_libre_set_raw((uint8_t)ch, true, sign * pct * 10);
+
+    char resp[48];
+    snprintf(resp, sizeof(resp), "RAW ok ch=%d spd=%d dir=%s\n", ch, pct, dir_name);
     usart2_send_string(resp);
 }
 
@@ -402,7 +452,7 @@ static void cmd_enable(const char *args) {
    ENABLE). */
 static void cmd_calibrate(void) {
     MC_libre_set_assist(0xFF);
-    for (int ch = 0; ch < 4; ch++) Motion_control_set_PWM((uint8_t)ch, 0);
+    for (int ch = 0; ch < 4; ch++) MC_libre_set_raw((uint8_t)ch, false, 0);
     IWDG->CTLR = 0xAAAA;
     MC_PULL_calibration_clear();
     MC_PULL_calibration_boot();
@@ -422,7 +472,7 @@ static void cmd_disable(const char *args) {
 
     /* Stop all motors */
     MC_libre_set_assist(0xFF);
-    for (int ch = 0; ch < 4; ch++) Motion_control_set_PWM((uint8_t)ch, 0);
+    for (int ch = 0; ch < 4; ch++) MC_libre_set_raw((uint8_t)ch, false, 0);
 
     hw_enabled = false;
     led_last_update = time_ticks32();
@@ -448,6 +498,9 @@ static void dispatch_command(const char *line) {
     } else if (strncmp(line, "STOP ", 5) == 0) {
         if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
         cmd_stop(line + 5);
+    } else if (strncmp(line, "RAW ", 4) == 0) {
+        if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
+        cmd_raw(line + 4);
     } else if (strncmp(line, "LED ", 4) == 0) {
         cmd_led(line + 4);
     } else if (strncmp(line, "LED", 3) == 0 && line[3] == '\0') {

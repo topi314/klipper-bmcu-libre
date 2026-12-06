@@ -87,6 +87,16 @@ def main():
         r = send_recv(f"STOP {ch}")
         check(f"STOP {ch}", r == f"STOP ok ch={ch}", r)
 
+    # --- RAW (fixed speed; lane 0 turns briefly) ---
+    print("\n=== RAW ===")
+    r = send_recv("RAW 0 30 FEED")
+    check("RAW 0 30 FEED", r == "RAW ok ch=0 spd=30 dir=FEED", r)
+    time.sleep(0.5)
+    r = send_recv("STOP 0")
+    check("STOP 0 after RAW", r == "STOP ok ch=0", r)
+    r = send_recv("RAW 0 30 SIDEWAYS")
+    check("RAW invalid direction -> ERR", r.startswith("ERR"), r)
+
     # --- ERROR HANDLING ---
     print("\n=== ERROR HANDLING ===")
     r = send_recv("BOGUS")

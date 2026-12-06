@@ -525,6 +525,26 @@ class TestBmcuGcodeCommands:
         feeder._cmd_stop(gcmd)
         assert ms._written == b"STOP 1\n", "BMCU_STOP CHANNEL=1 must write 'STOP 1\\n'"
 
+    def test_cmd_raw_defaults(self, monkeypatch):
+        """BMCU_RAW CHANNEL=0 defaults to SPEED=50 DIR=FEED."""
+        feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(0,))
+        feeder._cmd_raw(MockGcmd({'CHANNEL': 0}))
+        assert serials[0]._written == b"RAW 0 50 FEED\n"
+
+    def test_cmd_raw_params(self, monkeypatch):
+        """SPEED and DIR are passed through; DIR is case-insensitive."""
+        feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(2,))
+        feeder._cmd_raw(MockGcmd({'CHANNEL': 2, 'SPEED': 100, 'DIR': 'retract'}))
+        assert serials[0]._written == b"RAW 2 100 RETRACT\n"
+
+    def test_cmd_raw_rejects_bad_dir(self, monkeypatch):
+        """Any DIR other than FEED/RETRACT raises and sends nothing."""
+        feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(0,))
+        serials[0]._written = b""
+        with pytest.raises(Exception, match="FEED or RETRACT"):
+            feeder._cmd_raw(MockGcmd({'CHANNEL': 0, 'DIR': 'FWD'}))
+        assert serials[0]._written == b""
+
     def test_cmd_status(self, monkeypatch):
         """BMCU_STATUS responds with header, column headers, separator, and data rows."""
         feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(0,))

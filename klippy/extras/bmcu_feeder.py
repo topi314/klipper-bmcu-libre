@@ -507,6 +507,22 @@ class BmcuFeeder:
             return
         self._serial.send("RUN %d\n" % self._channels[ch_id].index)
 
+    def _cmd_raw(self, gcmd):
+        """BMCU_RAW CHANNEL=N [SPEED=0-100] [DIR=FEED|RETRACT]: fixed-speed
+        drive until BMCU_STOP, bypassing feed assist (works on empty slots).
+        FEED maps through the motor direction the firmware learned."""
+        ch_id = gcmd.get_int('CHANNEL', minval=0)
+        speed = gcmd.get_int('SPEED', 50, minval=0, maxval=100)
+        direction = str(gcmd.get('DIR', 'FEED')).upper()
+        if direction not in ('FEED', 'RETRACT'):
+            raise gcmd.error(
+                "BMCU: DIR must be FEED or RETRACT, got '%s'" % direction)
+        if ch_id not in self._channels:
+            gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
+            return
+        self._serial.send("RAW %d %d %s\n" % (
+            self._channels[ch_id].index, speed, direction))
+
     def _cmd_stop(self, gcmd):
         ch_id = gcmd.get_int('CHANNEL', minval=0)
         if ch_id not in self._channels:
@@ -953,8 +969,11 @@ class BmcuRegistry:
         reg = self.gcode.register_command
         reg('BMCU_RUN', self._route('_cmd_run'),
             desc="Start BMCU feed assist on a channel: BMCU_RUN CHANNEL=0")
+        reg('BMCU_RAW', self._route('_cmd_raw'),
+            desc="Drive a BMCU lane at a fixed speed until BMCU_STOP:"
+                 " BMCU_RAW CHANNEL=0 [SPEED=50] [DIR=FEED|RETRACT]")
         reg('BMCU_STOP', self._route('_cmd_stop'),
-            desc="Stop BMCU feed assist on a channel: BMCU_STOP CHANNEL=0")
+            desc="Stop BMCU feed assist or raw drive: BMCU_STOP CHANNEL=0")
         reg('BMCU_RESET_FEED', self._cmd_reset_feed,
             desc="Reset BMCU feed distance counter: BMCU_RESET_FEED [CHANNEL=0]")
         reg('BMCU_STATUS', self._cmd_status,

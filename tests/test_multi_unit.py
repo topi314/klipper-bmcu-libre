@@ -89,6 +89,16 @@ class TestMultiUnit:
         run(MockGcmd({'CHANNEL': 2}))
         assert sa._written == b"RUN 2\n"
 
+    def test_raw_routes_with_physical_index(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        sa, sb = _serial_of(fs['a']), _serial_of(fs['b'])
+        sa._written = sb._written = b""
+        printer.lookup_object('gcode')._commands['BMCU_RAW'](
+            MockGcmd({'CHANNEL': 5}))
+        assert sb._written == b"RAW 1 50 FEED\n"
+        assert sa._written == b""
+
     def test_unconfigured_channel_reports(self, monkeypatch):
         printer, fs, _ = _build(monkeypatch, SIX)
         _connect(printer)

@@ -104,7 +104,8 @@ A magnet status of `offline` (or any value other than `ok`/`low`/`high`/`unknown
 |---------|-------------|
 | `BMCU_STATUS [UNIT=name]` | Print per-channel status table (all units, or one) |
 | `BMCU_RUN CHANNEL=N` | Start feed assist on channel N: the firmware's pressure loop feeds as fast as the toolhead pulls on the buffer. One channel per unit at a time |
-| `BMCU_STOP CHANNEL=N` | Stop feed assist on channel N (the motor brakes) |
+| `BMCU_STOP CHANNEL=N` | Stop feed assist or raw drive on channel N (the motor brakes) |
+| `BMCU_RAW CHANNEL=N [SPEED=S] [DIR=FEED\|RETRACT]` | Drive channel N at a fixed speed (0–100 %, default 50) and direction (default `FEED`, toward the toolhead) until `BMCU_STOP`, bypassing feed assist. Works on empty slots, for loading, unloading or spreading grease |
 | `BMCU_ENABLE [UNIT=name]` | Send ENABLE to firmware (init hardware) |
 | `BMCU_DISCONNECT [UNIT=name]` | Disable firmware and release serial port for flashing |
 | `BMCU_CONNECT [UNIT=name]` | Reconnect serial port after flashing, or after plugging in a unit that was missing at startup |
