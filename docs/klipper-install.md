@@ -61,7 +61,7 @@ You should see a per-channel status table showing filament presence, motor state
 | `BMCU_STATUS` | Print per-channel status table |
 | `BMCU_RUN CHANNEL=N` | Start feed assist on channel N (follows the buffer) |
 | `BMCU_STOP CHANNEL=N` | Stop feed assist or raw drive on channel N |
-| `BMCU_RAW CHANNEL=N SPEED=50 DIR=FEED` | Fixed-speed drive until `BMCU_STOP` (`DIR=FEED` or `RETRACT`) |
+| `BMCU_RAW CHANNEL=N SPEED=50 DIR=FEED` | Fixed-speed drive until `BMCU_STOP` (`DIR=FEED` or `RETRACT`; `FORCE=1` drives even with the encoder offline) |
 | `BMCU_ENABLE` | Send ENABLE to firmware (init hardware) |
 | `BMCU_DISCONNECT` | Disable firmware and release serial port (for flashing) |
 | `BMCU_CONNECT` | Reconnect serial port and resume polling |

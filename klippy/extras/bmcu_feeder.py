@@ -508,20 +508,23 @@ class BmcuFeeder:
         self._serial.send("RUN %d\n" % self._channels[ch_id].index)
 
     def _cmd_raw(self, gcmd):
-        """BMCU_RAW CHANNEL=N [SPEED=0-100] [DIR=FEED|RETRACT]: fixed-speed
-        drive until BMCU_STOP, bypassing feed assist (works on empty slots).
-        FEED maps through the motor direction the firmware learned."""
+        """BMCU_RAW CHANNEL=N [SPEED=0-100] [DIR=FEED|RETRACT] [FORCE=0|1]:
+        fixed-speed drive until BMCU_STOP, bypassing feed assist (works on
+        empty slots). FEED maps through the motor direction the firmware
+        learned. FORCE=1 also drives while the lane's encoder is offline."""
         ch_id = gcmd.get_int('CHANNEL', minval=0)
         speed = gcmd.get_int('SPEED', 50, minval=0, maxval=100)
         direction = str(gcmd.get('DIR', 'FEED')).upper()
+        force = gcmd.get_int('FORCE', 0, minval=0, maxval=1)
         if direction not in ('FEED', 'RETRACT'):
             raise gcmd.error(
                 "BMCU: DIR must be FEED or RETRACT, got '%s'" % direction)
         if ch_id not in self._channels:
             gcmd.respond_info("BMCU: channel %d not configured" % ch_id)
             return
-        self._serial.send("RAW %d %d %s\n" % (
-            self._channels[ch_id].index, speed, direction))
+        self._serial.send("RAW %d %d %s%s\n" % (
+            self._channels[ch_id].index, speed, direction,
+            " FORCE" if force else ""))
 
     def _cmd_stop(self, gcmd):
         ch_id = gcmd.get_int('CHANNEL', minval=0)
@@ -971,7 +974,7 @@ class BmcuRegistry:
             desc="Start BMCU feed assist on a channel: BMCU_RUN CHANNEL=0")
         reg('BMCU_RAW', self._route('_cmd_raw'),
             desc="Drive a BMCU lane at a fixed speed until BMCU_STOP:"
-                 " BMCU_RAW CHANNEL=0 [SPEED=50] [DIR=FEED|RETRACT]")
+                 " BMCU_RAW CHANNEL=0 [SPEED=50] [DIR=FEED|RETRACT] [FORCE=0|1]")
         reg('BMCU_STOP', self._route('_cmd_stop'),
             desc="Stop BMCU feed assist or raw drive: BMCU_STOP CHANNEL=0")
         reg('BMCU_RESET_FEED', self._cmd_reset_feed,

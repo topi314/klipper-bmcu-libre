@@ -10,17 +10,17 @@ Subject: [PATCH 3/3] Klipper control of the feed assist and calibration
   RAW) that bypasses the state machine, so a lane can be driven at a set
   speed even with no filament. Positive PWM feeds, using the motor
   direction the firmware learned, so feed means feed on every lane.
+  RAW ... FORCE also drives a lane whose encoder is offline, for bench
+  work with a module open.
 - Buffer gestures (auto-unload, empty pull-out, hold-to-recalibrate) are
   off in the libre build so only Klipper commands move filament.
 - MC_PULL_calibration_load(): apply a stored slider calibration without
   ever starting the interactive sweep, so ENABLE cannot block. The sweep
   (UART CALIBRATE) feeds the watchdog while it waits for the user.
 
-Applies on top of 0001 and 0002.
----
 --- a/src/Motion_control.cpp
 +++ b/src/Motion_control.cpp
-@@ -247,6 +247,20 @@
+@@ -247,6 +247,22 @@
  static constexpr uint64_t AUTO_UNLOAD_EMPTY_MS       = 1500ull;
  static constexpr float    AUTO_UNLOAD_PWM_PULL       = 850.0f;
  
@@ -34,6 +34,8 @@ Applies on top of 0001 and 0002.
 +// machine. Positive = feed, mapped through the learned motor direction.
 +static uint8_t g_libre_raw_on[4]  = {0, 0, 0, 0};
 +static int     g_libre_raw_pwm[4] = {0, 0, 0, 0};
++// Forced raw also drives a lane whose encoder is offline (bench use).
++static uint8_t g_libre_raw_force[4] = {0, 0, 0, 0};
 +#else
 +static constexpr bool kGestures = true;
 +#endif
@@ -41,7 +43,20 @@ Applies on top of 0001 and 0002.
  static uint8_t  auto_unload_arm[4]          = {0,0,0,0};
  static uint8_t  auto_unload_active[4]       = {0,0,0,0};
  static uint8_t  auto_unload_blocked[4]      = {0,0,0,0};
-@@ -2536,7 +2550,17 @@
+@@ -2529,14 +2545,29 @@
+ 
+     for (uint8_t i = 0; i < kChCount; i++)
+     {
+-        if (!AS5600_is_good(i))
++#ifdef UART_PROTOCOL_ENABLED
++        const bool raw_forced = g_libre_raw_on[i] && g_libre_raw_force[i];
++#else
++        const bool raw_forced = false;
++#endif
++        if (!AS5600_is_good(i) && !raw_forced)
+         {
+             MOTOR_CONTROL[i].set_motion(filament_motion_enum::filament_motion_stop, 100, time_now);
+             Motion_control_set_PWM(i, 0);
              continue;
          }
  
@@ -60,7 +75,7 @@ Applies on top of 0001 and 0002.
              (!auto_unload_active[i] && MOTOR_CONTROL[i].motion != filament_motion_enum::filament_motion_pressure_ctrl_idle))
          {
              auto_unload_arm[i]          = 0u;
-@@ -2624,7 +2648,7 @@
+@@ -2624,7 +2655,7 @@
              }
          }
  
@@ -69,7 +84,7 @@ Applies on top of 0001 and 0002.
              filament_channel_inserted[i] &&
              (MC_ONLINE_key_stu[i] == 0u) &&
              (MC_PULL_pct_f[i] > 80.0f) &&
-@@ -2777,7 +2801,7 @@
+@@ -2777,7 +2808,7 @@
          }
      }
  
@@ -78,7 +93,7 @@ Applies on top of 0001 and 0002.
      {
          int pressed = -1;
  
-@@ -3122,3 +3146,69 @@
+@@ -3122,3 +3153,71 @@
  
      MOTOR_init();
  }
@@ -132,13 +147,15 @@ Applies on top of 0001 and 0002.
 +}
 +
 +// Fixed-PWM drive: pwm > 0 feeds, pwm < 0 retracts (|pwm| <= PWM_lim).
++// force also drives while the lane's encoder is offline.
 +// Switching it off brakes the motor until the state machine takes over.
-+void MC_libre_set_raw(uint8_t ch, bool on, int pwm)
++void MC_libre_set_raw(uint8_t ch, bool on, int pwm, bool force)
 +{
 +    if (ch >= kChCount) return;
 +    if (pwm >  PWM_lim) pwm =  PWM_lim;
 +    if (pwm < -PWM_lim) pwm = -PWM_lim;
 +    g_libre_raw_pwm[ch] = pwm;
++    g_libre_raw_force[ch] = (on && force) ? 1u : 0u;
 +    g_libre_raw_on[ch]  = on ? 1u : 0u;
 +    if (!on) Motion_control_set_PWM(ch, 0);
 +}
@@ -159,7 +176,7 @@ Applies on top of 0001 and 0002.
 +uint8_t MC_libre_get_assist(void);
 +float   MC_libre_pull_pct(uint8_t ch);
 +bool    MC_libre_latched(uint8_t ch);
-+void    MC_libre_set_raw(uint8_t ch, bool on, int pwm);
++void    MC_libre_set_raw(uint8_t ch, bool on, int pwm, bool force = false);
 +bool    MC_libre_get_raw(uint8_t ch);
 +#endif
 +

@@ -8,10 +8,11 @@
  *              controlled feed assist (on_use) feeds as fast as the toolhead
  *              pulls on the buffer. One channel per unit at a time.
  *   STOP <ch>  end feed assist or raw drive on <ch> (motor brakes).
- *   RAW <ch> [pct] [FEED|RETRACT]
+ *   RAW <ch> [pct] [FEED|RETRACT] [FORCE]
  *              fixed speed (0-100 %, default 50) and direction (default
  *              FEED), bypassing the state machine; works on empty slots.
  *              FEED uses the learned motor direction. STOP ends it.
+ *              FORCE also drives while the lane's encoder is offline.
  *   CALIBRATE  interactive buffer-slider sweep (LED-guided), stored in flash.
  *              ENABLE only loads a stored calibration and reports cal=0/1.
  *
@@ -269,7 +270,8 @@ static void cmd_stop(const char *args) {
 
 /* ---------- RAW command ---------- */
 
-/* RAW <ch> [pct] [FEED|RETRACT] -- fixed-speed drive until STOP. */
+/* RAW <ch> [pct] [FEED|RETRACT] [FORCE] -- fixed-speed drive until STOP.
+   FORCE drives even while the encoder is offline (module open). */
 static void cmd_raw(const char *args) {
     int ch = parse_channel(args);
     if (ch < 0 || (args[1] != '\0' && args[1] != ' ')) {
@@ -292,17 +294,30 @@ static void cmd_raw(const char *args) {
     if (strncmp(p, "RETRACT", 7) == 0) {
         sign = -1;
         dir_name = "RETRACT";
-    } else if (*p != '\0' && strncmp(p, "FEED", 4) != 0) {
+        p += 7;
+    } else if (strncmp(p, "FEED", 4) == 0) {
+        p += 4;
+    }
+    while (*p == ' ') p++;
+
+    bool force = false;
+    if (strncmp(p, "FORCE", 5) == 0) {
+        force = true;
+        p += 5;
+        while (*p == ' ') p++;
+    }
+    if (*p != '\0') {
         usart2_send_string("ERR invalid direction\n");
         return;
     }
 
     if (MC_libre_get_assist() == (uint8_t)ch)
         MC_libre_set_assist(0xFF);
-    MC_libre_set_raw((uint8_t)ch, true, sign * pct * 10);
+    MC_libre_set_raw((uint8_t)ch, true, sign * pct * 10, force);
 
-    char resp[48];
-    snprintf(resp, sizeof(resp), "RAW ok ch=%d spd=%d dir=%s\n", ch, pct, dir_name);
+    char resp[56];
+    snprintf(resp, sizeof(resp), "RAW ok ch=%d spd=%d dir=%s%s\n", ch, pct, dir_name,
+             force ? " force=1" : "");
     usart2_send_string(resp);
 }
 

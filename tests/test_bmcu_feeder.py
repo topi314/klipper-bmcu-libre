@@ -537,6 +537,12 @@ class TestBmcuGcodeCommands:
         feeder._cmd_raw(MockGcmd({'CHANNEL': 2, 'SPEED': 100, 'DIR': 'retract'}))
         assert serials[0]._written == b"RAW 2 100 RETRACT\n"
 
+    def test_cmd_raw_force(self, monkeypatch):
+        """FORCE=1 appends FORCE so the firmware ignores an offline encoder."""
+        feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(1,))
+        feeder._cmd_raw(MockGcmd({'CHANNEL': 1, 'SPEED': 80, 'FORCE': 1}))
+        assert serials[0]._written == b"RAW 1 80 FEED FORCE\n"
+
     def test_cmd_raw_rejects_bad_dir(self, monkeypatch):
         """Any DIR other than FEED/RETRACT raises and sends nothing."""
         feeder, serials = self._make_feeder_with_channels(monkeypatch, ch_ids=(0,))
