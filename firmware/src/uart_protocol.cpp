@@ -321,6 +321,40 @@ static void cmd_raw(const char *args) {
     usart2_send_string(resp);
 }
 
+/* ---------- TUNE command ---------- */
+
+/* TUNE                          -- report the feed-assist tuning
+   TUNE <min> <max> <kick> <jam> -- set it: PWM 0-1000 just below the band,
+   PWM at/below 50 % buffer (and cap), stall kick PWM, and the ms the buffer
+   may stay below 40 % before the jam latch (0-60000). RAM only. */
+static void cmd_tune(const char *args) {
+    const char *p = args;
+    while (*p == ' ') p++;
+    if (*p != '\0') {
+        long v[4];
+        for (int i = 0; i < 4; i++) {
+            char *end;
+            v[i] = strtol(p, &end, 10);
+            if (end == p) { usart2_send_string("ERR usage: TUNE <min> <max> <kick> <jam_ms>\n"); return; }
+            p = end;
+            while (*p == ' ') p++;
+        }
+        if (*p != '\0' || v[0] < 0 || v[0] > 1000 || v[1] < v[0] || v[1] > 1000 ||
+            v[2] < 0 || v[2] > 1000 || v[3] < 0 || v[3] > 60000) {
+            usart2_send_string("ERR TUNE out of range\n");
+            return;
+        }
+        MC_libre_set_tune((int)v[0], (int)v[1], (int)v[2], (uint32_t)v[3]);
+    }
+    int mn, mx, kick;
+    uint32_t jam;
+    MC_libre_get_tune(&mn, &mx, &kick, &jam);
+    char resp[64];
+    snprintf(resp, sizeof(resp), "TUNE ok min=%d max=%d kick=%d jam=%lu\n",
+             mn, mx, kick, (unsigned long)jam);
+    usart2_send_string(resp);
+}
+
 /* ---------- LED command ---------- */
 
 /*
@@ -516,6 +550,8 @@ static void dispatch_command(const char *line) {
     } else if (strncmp(line, "RAW ", 4) == 0) {
         if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
         cmd_raw(line + 4);
+    } else if (strncmp(line, "TUNE", 4) == 0 && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_tune(line + 4);
     } else if (strncmp(line, "LED ", 4) == 0) {
         cmd_led(line + 4);
     } else if (strncmp(line, "LED", 3) == 0 && line[3] == '\0') {

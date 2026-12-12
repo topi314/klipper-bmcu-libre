@@ -20,8 +20,10 @@ def _cfg(printer, name, params):
     return c
 
 
-def _build(monkeypatch, channels, feeders=(('a', SER_A), ('b', SER_B))):
-    """channels: {global_id: {params}}; feeders: (unit or None, serial)."""
+def _build(monkeypatch, channels, feeders=(('a', SER_A), ('b', SER_B)),
+           feeder_params=None):
+    """channels: {global_id: {params}}; feeders: (unit or None, serial);
+    feeder_params: {unit: {extra [bmcu_feeder] options}}."""
     printer = MockPrinter()
     printer._objects['idle_timeout'] = MockIdleTimeout()
     printer._objects['pause_resume'] = MockPauseResume()
@@ -37,7 +39,9 @@ def _build(monkeypatch, channels, feeders=(('a', SER_A), ('b', SER_B))):
     fs = {}
     for unit, port in feeders:
         name = 'bmcu_feeder' if unit is None else 'bmcu_feeder %s' % unit
-        cfg = _cfg(printer, name, {'serial': port})
+        params = {'serial': port}
+        params.update((feeder_params or {}).get(unit, {}))
+        cfg = _cfg(printer, name, params)
         fs[unit] = (load_config if unit is None else load_config_prefix)(cfg)
     for ch_id, params in channels.items():
         name = 'bmcu_channel %d' % ch_id
@@ -286,3 +290,55 @@ class TestMissingUnit:
         assert "disconnected" in gcmd._responses[0]
         gcode._commands['BMCU_RUN'](MockGcmd({'CHANNEL': 1}))
         assert sa._written == b"RUN 1\n"
+
+
+class TestTune:
+    """BMCU_TUNE and the assist_* options drive the firmware TUNE command."""
+
+    def _tune(self, printer, params):
+        printer.lookup_object('gcode')._commands['BMCU_TUNE'](
+            MockGcmd(params))
+
+    def test_no_options_sends_nothing_on_connect(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        assert b"TUNE" not in _serial_of(fs['a'])._written
+        assert fs['a']._tune is None
+
+    def test_options_sent_after_connect_with_defaults_filled(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX,
+                                feeder_params={'a': {'assist_pwm_min': 650}})
+        _connect(printer)
+        assert b"TUNE 650 1000 1000 3000\n" in _serial_of(fs['a'])._written
+        assert b"TUNE" not in _serial_of(fs['b'])._written
+
+    def test_bare_command_queries_every_unit(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        sa, sb = _serial_of(fs['a']), _serial_of(fs['b'])
+        sa._written = sb._written = b""
+        self._tune(printer, {})
+        assert sa._written == b"TUNE\n" and sb._written == b"TUNE\n"
+
+    def test_partial_set_keeps_other_values(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        sa, sb = _serial_of(fs['a']), _serial_of(fs['b'])
+        sa._written = sb._written = b""
+        self._tune(printer, {'UNIT': 'b', 'MIN': 800})
+        assert sb._written == b"TUNE 800 1000 1000 3000\n"
+        assert sa._written == b""
+        sb._written = b""
+        self._tune(printer, {'UNIT': 'b', 'JAM_MS': 5000})
+        assert sb._written == b"TUNE 800 1000 1000 5000\n"
+
+    def test_reply_is_shown(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        shown = []
+        monkeypatch.setattr(fs['a'].gcode, 'respond_info', shown.append,
+                            raising=False)
+        monkeypatch.setattr(fs['a']._serial, 'get_lines',
+                            lambda: [('LINE', 'TUNE ok min=700 max=1000 kick=1000 jam=3000')])
+        fs['a']._drain_lines()
+        assert any('TUNE ok min=700' in m for m in shown)

@@ -38,6 +38,11 @@ _MAG_FAULT_DEBOUNCE_POLLS = 3
 # detector may never fire at typical print rates.
 _STALL_RATE_WARNING_MMS = 2.0
 
+# Firmware feed-assist defaults (TUNE): PWM just below the buffer band, PWM
+# at/below 50 % buffer and cap, stall kick PWM, ms below 40 % before the jam
+# latch. Used to fill unset values when only some are given.
+_TUNE_DEFAULTS = (700, 1000, 1000, 3000)
+
 
 # ---------------------------------------------------------------------------
 # BmcuSerial — non-blocking serial I/O via Klipper reactor fd-watching
@@ -326,6 +331,21 @@ class BmcuFeeder:
                 "device assignment (got: %s)" % self.serial_port)
         self.baud = config.getint('baud', 115200)
         self.poll_interval = config.getfloat('poll_interval', 0.5, minval=0.1)
+        # Feed-assist tuning (firmware TUNE). Unset keeps the firmware's
+        # defaults; any option set sends all four after every connect,
+        # because opening the port reboots the BMCU and resets them.
+        tune = [config.getint('assist_pwm_min', None, minval=0, maxval=1000),
+                config.getint('assist_pwm_max', None, minval=0, maxval=1000),
+                config.getint('assist_kick_pwm', None, minval=0, maxval=1000),
+                config.getint('assist_jam_ms', None, minval=0, maxval=60000)]
+        if any(v is not None for v in tune):
+            self._tune = [d if v is None else v
+                          for v, d in zip(tune, _TUNE_DEFAULTS)]
+            if self._tune[1] < self._tune[0]:
+                raise config.error(
+                    "BMCU: assist_pwm_max must be >= assist_pwm_min")
+        else:
+            self._tune = None
         self._serial = None
         self._connect_error = None
         self._poll_timer_handle = None
@@ -390,6 +410,7 @@ class BmcuFeeder:
             serial_obj = BmcuSerial(self.serial_port, self.baud, self.reactor)
             serial_obj.connect()
             self._serial = serial_obj
+            self._send_tune()
         except Exception as e:
             self._serial = None
             self._connect_error = (
@@ -497,6 +518,32 @@ class BmcuFeeder:
         else:
             gcmd.respond_info("BMCU: already disconnected")
 
+    def _send_tune(self):
+        if self._tune is not None and self._serial is not None:
+            self._serial.send("TUNE %d %d %d %d\n" % tuple(self._tune))
+
+    def _cmd_tune(self, gcmd):
+        """BMCU_TUNE [UNIT=] [MIN=] [MAX=] [KICK=] [JAM_MS=]: show or set
+        the feed-assist tuning. Unset values keep their last value. The
+        reply shows on the next status poll."""
+        if self._serial is None:
+            gcmd.respond_info("BMCU unit %s: not connected"
+                              % self._unit_label())
+            return
+        names = ('MIN', 'MAX', 'KICK', 'JAM_MS')
+        given = [gcmd.get_int(n, None, minval=0,
+                              maxval=60000 if n == 'JAM_MS' else 1000)
+                 for n in names]
+        if all(v is None for v in given):
+            self._serial.send("TUNE\n")
+            return
+        base = self._tune if self._tune is not None else list(_TUNE_DEFAULTS)
+        tune = [b if v is None else v for v, b in zip(given, base)]
+        if tune[1] < tune[0]:
+            raise gcmd.error("BMCU: MAX must be >= MIN")
+        self._tune = tune
+        self._send_tune()
+
     def _cmd_connect(self, gcmd):
         """Reconnect serial port and resume polling."""
         if self._serial is not None:
@@ -505,6 +552,7 @@ class BmcuFeeder:
         try:
             self._serial = BmcuSerial(self.serial_port, self.baud, self.reactor)
             self._serial.connect()
+            self._send_tune()
             self._poll_timer_handle = self.reactor.register_timer(
                 self._poll_status,
                 self.reactor.monotonic() + self.poll_interval)
@@ -618,6 +666,9 @@ class BmcuFeeder:
                 self._handle_serial_error(content)
             elif content.startswith('STATUS ok'):
                 self._dispatch_status_line(content)
+            elif content.startswith('TUNE ') or content.startswith('ERR'):
+                self.gcode.respond_info(
+                    "BMCU unit %s: %s" % (self._unit_label(), content))
 
     def _drop_failed_serial(self):
         """Mark this unit disconnected after its port died, so channel
@@ -1031,6 +1082,9 @@ class BmcuRegistry:
             desc="Send ENABLE to BMCU firmware (init hardware) [UNIT=name]")
         reg('BMCU_DISCONNECT', self._per_unit('_cmd_disconnect'),
             desc="Disconnect BMCU serial port (for flashing) [UNIT=name]")
+        reg('BMCU_TUNE', self._per_unit('_cmd_tune'),
+            desc="Show or set BMCU feed-assist tuning [UNIT=name] [MIN=0-1000]"
+                 " [MAX=0-1000] [KICK=0-1000] [JAM_MS=0-60000]")
         reg('BMCU_CONNECT', self._per_unit('_cmd_connect'),
             desc="Reconnect BMCU serial port after flashing [UNIT=name]")
 

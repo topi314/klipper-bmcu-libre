@@ -270,7 +270,8 @@ class MockConfig:
         if key in self._params:
             val = int(self._params[key])
         elif default is not _SENTINEL:
-            val = default
+            # Like Klipper: a missing option returns its default unchecked.
+            return default
         else:
             raise KeyError("Missing config key: %s" % key)
         if minval is not None and val < minval:

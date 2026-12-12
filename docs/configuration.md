@@ -18,6 +18,12 @@ poll_interval: 0.5   # Status query interval in seconds
 | `serial` | (required) | Serial path to BMCU — must use `/dev/serial/by-path/` |
 | `baud` | `115200` | Baud rate — must match firmware |
 | `poll_interval` | `0.5` | How often to query BMCU status (seconds) |
+| `assist_pwm_min` | firmware (`700`) | Feed-assist PWM (0–1000) as soon as the buffer drops below its band. Upstream uses 380, which low-torque motors cannot turn on |
+| `assist_pwm_max` | firmware (`1000`) | Feed-assist PWM at a buffer of 50 % and below, and the cap (upstream 900) |
+| `assist_kick_pwm` | firmware (`1000`) | PWM of the kick a stalled feed-assist motor gets (upstream 850) |
+| `assist_jam_ms` | firmware (`3000`) | How long the buffer may stay below 40 % before feed assist latches off as a jam (upstream latches at once) |
+
+The `assist_*` options need firmware with the `TUNE` command. Leave them all out to keep the firmware's defaults. If any is set, all four are sent after every connect, since opening the port reboots the BMCU; unset ones take the defaults above. `BMCU_TUNE` changes them at runtime.
 
 Replace `YOUR_PATH_HERE` with the full path from `ls /dev/serial/by-path/`. See [klipper-install.md](klipper-install.md) for how to find it. The simplest way to get started is:
 
@@ -108,6 +114,7 @@ A magnet status of `offline` (or any value other than `ok`/`low`/`high`/`unknown
 | `BMCU_RAW CHANNEL=N [SPEED=S] [DIR=FEED\|RETRACT] [FORCE=1]` | Drive channel N at a fixed speed (0–100 %, default 50) and direction (default `FEED`, toward the toolhead) until `BMCU_STOP`, bypassing feed assist. Works on empty slots, for loading, unloading or spreading grease. Normally it won't drive a lane whose encoder is offline; `FORCE=1` drives it anyway, e.g. with the module open on the bench |
 | `BMCU_ENABLE [UNIT=name]` | Send ENABLE to firmware (init hardware) |
 | `BMCU_DISCONNECT [UNIT=name]` | Disable firmware and release serial port for flashing |
+| `BMCU_TUNE [UNIT=name] [MIN=] [MAX=] [KICK=] [JAM_MS=]` | Show (no values) or set the feed-assist tuning described under the `assist_*` options. Unset values keep their last value. Lasts until the next connect; put lasting values in `[bmcu_feeder]` |
 | `BMCU_CONNECT [UNIT=name]` | Reconnect serial port after flashing, or after plugging in a unit that was missing at startup |
 | `BMCU_RESET_FEED` | Reset feed distance counter and the activity tracker (all channels or `CHANNEL=N`). Call this from `PRINT_START` so the opening purge starts from a clean slate |
 | `SET_BMCU_SENSOR CHANNEL=N ENABLE=0\|1 [QUIET=1]` | Disable/enable runout detection for channel N; `QUIET=1` skips the console confirmation |

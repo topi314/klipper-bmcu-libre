@@ -1,0 +1,141 @@
+Subject: [PATCH 4/4] Feed-assist tuning for low-torque motors
+
+Upstream's on_use feed assist drives the lane at 380 PWM just below the
+buffer band, rising to a 900 cap at 50 %, kicks a stalled motor at 850,
+and latches the lane off the moment the buffer falls below 40 %. Low-
+torque motors do not turn below ~60 % PWM with filament loaded, so the
+buffer keeps falling while the lane stalls and the jam latch trips.
+
+- The PWM just below the band, the PWM at/below 50 % (also the cap) and
+  the stall kick are now variables, defaulting to 700, 1000 and 1000.
+- The jam latch waits until the buffer has stayed below 40 % for
+  g_libre_jam_ms (default 3000 ms); RUN resets that timer.
+- MC_libre_set_tune / MC_libre_get_tune back the UART TUNE command. The
+  values live in RAM and return to the defaults on reboot.
+- Builds without UART_PROTOCOL_ENABLED keep upstream's values.
+
+--- a/src/Motion_control.cpp
++++ b/src/Motion_control.cpp
+@@ -259,8 +259,25 @@
+ static int     g_libre_raw_pwm[4] = {0, 0, 0, 0};
+ // Forced raw also drives a lane whose encoder is offline (bench use).
+ static uint8_t g_libre_raw_force[4] = {0, 0, 0, 0};
++// Feed-assist tuning (UART "TUNE"). The defaults suit low-torque motors,
++// which do not turn below ~60 % PWM with filament loaded; upstream's curve
++// (380-900, kick 850, instant jam latch) leaves them stalled until the
++// buffer falls below 40 % and the lane latches off.
++static int      g_libre_assist_min = 700;   // PWM just below the band (upstream 380)
++static int      g_libre_assist_max = 1000;  // PWM at buffer <= 50 % and cap (upstream 900)
++static int      g_libre_kick       = 1000;  // stall kick PWM (upstream 850)
++static uint32_t g_libre_jam_ms     = 3000;  // buffer < 40 % this long -> jam latch (upstream 0)
++static uint32_t g_libre_low_us[4]  = {0u, 0u, 0u, 0u};
++#define ON_USE_PWM_LO   ((float)g_libre_assist_min)
++#define ON_USE_PWM_FAST ((float)g_libre_assist_max)
++#define ON_USE_PWM_CAP  ((float)g_libre_assist_max)
++#define ON_USE_KICK_PWM ((float)g_libre_kick)
+ #else
+ static constexpr bool kGestures = true;
++#define ON_USE_PWM_LO   380.0f
++#define ON_USE_PWM_FAST 900.0f
++#define ON_USE_PWM_CAP  900.0f
++#define ON_USE_KICK_PWM 850.0f
+ #endif
+ 
+ static uint8_t  auto_unload_arm[4]          = {0,0,0,0};
+@@ -1545,12 +1562,12 @@
+                     }
+                 }
+ 
+-                constexpr float pwm_lo          = 380.0f;
++                const float pwm_lo          = ON_USE_PWM_LO;
+                 constexpr float pct_fast_onuse  = 50.0f;
+-                constexpr float pwm_fast_onuse  = 900.0f;
+-                constexpr float pwm_cap         = 900.0f;
++                const float pwm_fast_onuse  = ON_USE_PWM_FAST;
++                const float pwm_cap         = ON_USE_PWM_CAP;
+ 
+-                constexpr float slope =
++                const float slope =
+                     (pwm_fast_onuse - pwm_lo) / ((target_pct - MC_ON_USE_BAND_LO_DELTA) - pct_fast_onuse);
+ 
+                 retract_hys_active = 0;
+@@ -1837,7 +1854,7 @@
+ 
+                 if (stall_s[CHx] > 0.15f)
+                 {
+-                    const float KICK_PWM = 850.0f;
++                    const float KICK_PWM = ON_USE_KICK_PWM;
+                     x = (x > 0.0f) ? KICK_PWM : -KICK_PWM;
+                 }
+ 
+@@ -1919,11 +1936,25 @@
+ 
+                 if (pct < 40.0f)
+                 {
+-                    g_on_use_low_latch[CHx] = 1u;
+-                    g_on_use_jam_latch[CHx] = 1u;
++#ifdef UART_PROTOCOL_ENABLED
++                    // Latch only once the buffer has stayed low for
++                    // g_libre_jam_ms, so a weak lane gets time to catch up.
++                    const uint32_t add_low = (uint32_t)(time_E * 1000000.0f + 0.5f);
++                    uint32_t low = g_libre_low_us[CHx] + add_low;
++                    if (low > 60000000u) low = 60000000u;
++                    g_libre_low_us[CHx] = low;
++                    if (low >= g_libre_jam_ms * 1000u)
++#endif
++                    {
++                        g_on_use_low_latch[CHx] = 1u;
++                        g_on_use_jam_latch[CHx] = 1u;
++                    }
+                 }
+                 else
+                 {
++#ifdef UART_PROTOCOL_ENABLED
++                    g_libre_low_us[CHx] = 0u;
++#endif
+                     const int pwm_cmd = pwm_out0;
+                     const int ax = (pwm_cmd < 0) ? -pwm_cmd : pwm_cmd;
+ 
+@@ -3171,6 +3202,7 @@
+         g_on_use_low_latch[i] = 0u;
+         g_on_use_jam_latch[i] = 0u;
+         g_on_use_hi_pwm_us[i] = 0u;
++        g_libre_low_us[i] = 0u;
+     }
+ 
+     if (ch < kChCount)
+@@ -3220,4 +3252,23 @@
+ {
+     return (ch < kChCount) && (g_libre_raw_on[ch] != 0u);
+ }
++
++// Feed-assist tuning: PWM just below the band, PWM at/below 50 % buffer
++// (also the cap), stall kick PWM, and how long the buffer may stay below
++// 40 % before the jam latch. RAM only: back to the defaults on reboot.
++void MC_libre_set_tune(int min_pwm, int max_pwm, int kick_pwm, uint32_t jam_ms)
++{
++    g_libre_assist_min = min_pwm;
++    g_libre_assist_max = max_pwm;
++    g_libre_kick       = kick_pwm;
++    g_libre_jam_ms     = jam_ms;
++}
++
++void MC_libre_get_tune(int *min_pwm, int *max_pwm, int *kick_pwm, uint32_t *jam_ms)
++{
++    *min_pwm  = g_libre_assist_min;
++    *max_pwm  = g_libre_assist_max;
++    *kick_pwm = g_libre_kick;
++    *jam_ms   = g_libre_jam_ms;
++}
+ #endif
+--- a/src/Motion_control.h
++++ b/src/Motion_control.h
+@@ -27,6 +27,8 @@
+ bool    MC_libre_latched(uint8_t ch);
+ void    MC_libre_set_raw(uint8_t ch, bool on, int pwm, bool force = false);
+ bool    MC_libre_get_raw(uint8_t ch);
++void    MC_libre_set_tune(int min_pwm, int max_pwm, int kick_pwm, uint32_t jam_ms);
++void    MC_libre_get_tune(int *min_pwm, int *max_pwm, int *kick_pwm, uint32_t *jam_ms);
+ #endif
+ 
+ // platformio.ini: -DBAMBU_BUS_AMS_NUM
