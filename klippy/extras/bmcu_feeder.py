@@ -42,6 +42,9 @@ _STALL_RATE_WARNING_MMS = 2.0
 # at/below 50 % buffer and cap, stall kick PWM, ms below 40 % before the jam
 # latch. Used to fill unset values when only some are given.
 _TUNE_DEFAULTS = (700, 1000, 1000, 3000)
+# Firmware overpush defaults (FILL): once feed assist starts pushing it keeps
+# pushing until the buffer reaches fill %, and pulls back only above band_hi %.
+_FILL_DEFAULTS = (75, 90)
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +349,18 @@ class BmcuFeeder:
                     "BMCU: assist_pwm_max must be >= assist_pwm_min")
         else:
             self._tune = None
+        # Overpush (firmware FILL), sent after every connect like TUNE.
+        fill = [config.getint('assist_fill_pct', None, minval=0, maxval=100),
+                config.getint('assist_band_hi_pct', None, minval=60,
+                              maxval=100)]
+        if any(v is not None for v in fill):
+            self._fill = [d if v is None else v
+                          for v, d in zip(fill, _FILL_DEFAULTS)]
+            if self._fill[1] < self._fill[0]:
+                raise config.error(
+                    "BMCU: assist_band_hi_pct must be >= assist_fill_pct")
+        else:
+            self._fill = None
         self._serial = None
         self._connect_error = None
         self._poll_timer_handle = None
@@ -521,11 +536,14 @@ class BmcuFeeder:
     def _send_tune(self):
         if self._tune is not None and self._serial is not None:
             self._serial.send("TUNE %d %d %d %d\n" % tuple(self._tune))
+        if self._fill is not None and self._serial is not None:
+            self._serial.send("FILL %d %d\n" % tuple(self._fill))
 
     def _cmd_tune(self, gcmd):
-        """BMCU_TUNE [UNIT=] [MIN=] [MAX=] [KICK=] [JAM_MS=]: show or set
-        the feed-assist tuning. Unset values keep their last value. The
-        reply shows on the next status poll."""
+        """BMCU_TUNE [UNIT=] [MIN=] [MAX=] [KICK=] [JAM_MS=] [FILL=]
+        [BAND_HI=]: show or set the feed-assist tuning and overpush. Unset
+        values keep their last value. The reply shows on the next status
+        poll."""
         if self._serial is None:
             gcmd.respond_info("BMCU unit %s: not connected"
                               % self._unit_label())
@@ -534,15 +552,31 @@ class BmcuFeeder:
         given = [gcmd.get_int(n, None, minval=0,
                               maxval=60000 if n == 'JAM_MS' else 1000)
                  for n in names]
-        if all(v is None for v in given):
+        fill_given = [gcmd.get_int('FILL', None, minval=0, maxval=100),
+                      gcmd.get_int('BAND_HI', None, minval=60, maxval=100)]
+        if all(v is None for v in given + fill_given):
             self._serial.send("TUNE\n")
+            self._serial.send("FILL\n")
             return
-        base = self._tune if self._tune is not None else list(_TUNE_DEFAULTS)
-        tune = [b if v is None else v for v, b in zip(given, base)]
-        if tune[1] < tune[0]:
-            raise gcmd.error("BMCU: MAX must be >= MIN")
-        self._tune = tune
-        self._send_tune()
+        tune = fill = None
+        if any(v is not None for v in given):
+            base = (self._tune if self._tune is not None
+                    else list(_TUNE_DEFAULTS))
+            tune = [b if v is None else v for v, b in zip(given, base)]
+            if tune[1] < tune[0]:
+                raise gcmd.error("BMCU: MAX must be >= MIN")
+        if any(v is not None for v in fill_given):
+            base = (self._fill if self._fill is not None
+                    else list(_FILL_DEFAULTS))
+            fill = [b if v is None else v for v, b in zip(fill_given, base)]
+            if fill[1] < fill[0]:
+                raise gcmd.error("BMCU: BAND_HI must be >= FILL")
+        if tune is not None:
+            self._tune = tune
+            self._serial.send("TUNE %d %d %d %d\n" % tuple(tune))
+        if fill is not None:
+            self._fill = fill
+            self._serial.send("FILL %d %d\n" % tuple(fill))
 
     def _cmd_connect(self, gcmd):
         """Reconnect serial port and resume polling."""
@@ -666,7 +700,8 @@ class BmcuFeeder:
                 self._handle_serial_error(content)
             elif content.startswith('STATUS ok'):
                 self._dispatch_status_line(content)
-            elif content.startswith('TUNE ') or content.startswith('ERR'):
+            elif (content.startswith('TUNE ') or content.startswith('FILL ')
+                  or content.startswith('ERR')):
                 self.gcode.respond_info(
                     "BMCU unit %s: %s" % (self._unit_label(), content))
 
@@ -1084,7 +1119,8 @@ class BmcuRegistry:
             desc="Disconnect BMCU serial port (for flashing) [UNIT=name]")
         reg('BMCU_TUNE', self._per_unit('_cmd_tune'),
             desc="Show or set BMCU feed-assist tuning [UNIT=name] [MIN=0-1000]"
-                 " [MAX=0-1000] [KICK=0-1000] [JAM_MS=0-60000]")
+                 " [MAX=0-1000] [KICK=0-1000] [JAM_MS=0-60000]"
+                 " [FILL=0-100] [BAND_HI=60-100]")
         reg('BMCU_CONNECT', self._per_unit('_cmd_connect'),
             desc="Reconnect BMCU serial port after flashing [UNIT=name]")
 

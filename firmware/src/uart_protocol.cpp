@@ -355,6 +355,39 @@ static void cmd_tune(const char *args) {
     usart2_send_string(resp);
 }
 
+/* ---------- FILL command ---------- */
+
+/* FILL                       -- report the overpush levels
+   FILL <fill_pct> <band_hi>  -- set them: once feed assist starts pushing
+   it keeps pushing until the buffer reaches fill_pct (0-100; <= 52 turns
+   overpush off), and it pulls filament back only above band_hi (60-100,
+   >= fill_pct). RAM only. */
+static void cmd_fill(const char *args) {
+    const char *p = args;
+    while (*p == ' ') p++;
+    if (*p != '\0') {
+        long v[2];
+        for (int i = 0; i < 2; i++) {
+            char *end;
+            v[i] = strtol(p, &end, 10);
+            if (end == p) { usart2_send_string("ERR usage: FILL <fill_pct> <band_hi_pct>\n"); return; }
+            p = end;
+            while (*p == ' ') p++;
+        }
+        if (*p != '\0' || v[0] < 0 || v[0] > 100 || v[1] < 60 || v[1] > 100 || v[1] < v[0]) {
+            usart2_send_string("ERR FILL out of range\n");
+            return;
+        }
+        MC_libre_set_fill((float)v[0], (float)v[1]);
+    }
+    float fill, band_hi;
+    MC_libre_get_fill(&fill, &band_hi);
+    char resp[48];
+    snprintf(resp, sizeof(resp), "FILL ok fill=%d band_hi=%d\n",
+             (int)(fill + 0.5f), (int)(band_hi + 0.5f));
+    usart2_send_string(resp);
+}
+
 /* ---------- LED command ---------- */
 
 /*
@@ -552,6 +585,8 @@ static void dispatch_command(const char *line) {
         cmd_raw(line + 4);
     } else if (strncmp(line, "TUNE", 4) == 0 && (line[4] == '\0' || line[4] == ' ')) {
         cmd_tune(line + 4);
+    } else if (strncmp(line, "FILL", 4) == 0 && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_fill(line + 4);
     } else if (strncmp(line, "LED ", 4) == 0) {
         cmd_led(line + 4);
     } else if (strncmp(line, "LED", 3) == 0 && line[3] == '\0') {

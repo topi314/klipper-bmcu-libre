@@ -318,7 +318,7 @@ class TestTune:
         sa, sb = _serial_of(fs['a']), _serial_of(fs['b'])
         sa._written = sb._written = b""
         self._tune(printer, {})
-        assert sa._written == b"TUNE\n" and sb._written == b"TUNE\n"
+        assert sa._written == b"TUNE\nFILL\n" and sb._written == b"TUNE\nFILL\n"
 
     def test_partial_set_keeps_other_values(self, monkeypatch):
         printer, fs, _ = _build(monkeypatch, SIX)
@@ -342,3 +342,43 @@ class TestTune:
                             lambda: [('LINE', 'TUNE ok min=700 max=1000 kick=1000 jam=3000')])
         fs['a']._drain_lines()
         assert any('TUNE ok min=700' in m for m in shown)
+
+    def test_fill_options_sent_after_connect(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX,
+                                feeder_params={'a': {'assist_fill_pct': 70}})
+        _connect(printer)
+        written = _serial_of(fs['a'])._written
+        assert b"FILL 70 90\n" in written
+        assert b"TUNE" not in written
+        assert b"FILL" not in _serial_of(fs['b'])._written
+
+    def test_fill_set_sends_only_fill(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        sa = _serial_of(fs['a'])
+        sa._written = b""
+        self._tune(printer, {'UNIT': 'a', 'FILL': 80})
+        assert sa._written == b"FILL 80 90\n"
+        sa._written = b""
+        self._tune(printer, {'UNIT': 'a', 'BAND_HI': 95, 'MIN': 750})
+        assert sa._written == b"TUNE 750 1000 1000 3000\nFILL 80 95\n"
+
+    def test_fill_above_band_hi_rejected(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        sa = _serial_of(fs['a'])
+        sa._written = b""
+        with pytest.raises(Exception):
+            self._tune(printer, {'UNIT': 'a', 'FILL': 95, 'BAND_HI': 90})
+        assert sa._written == b""
+
+    def test_fill_reply_is_shown(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        _connect(printer)
+        shown = []
+        monkeypatch.setattr(fs['a'].gcode, 'respond_info', shown.append,
+                            raising=False)
+        monkeypatch.setattr(fs['a']._serial, 'get_lines',
+                            lambda: [('LINE', 'FILL ok fill=75 band_hi=90')])
+        fs['a']._drain_lines()
+        assert any('FILL ok fill=75' in m for m in shown)

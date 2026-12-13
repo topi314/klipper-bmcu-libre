@@ -1,0 +1,114 @@
+Subject: [PATCH 5/5] Feed-assist overpush: keep the buffer compressed
+
+Feed assist starts pushing when the buffer drops just below 52 % and
+stops the moment it is back above, so a low-torque lane runs many short
+pushes, each from standstill, and only ~10 mm of filament sits between
+the band and the 40 % jam threshold.
+
+- Once the lane starts pushing it keeps pushing, at the low end of the
+  curve, until the buffer reaches fill_pct (default 75 %). The start
+  point stays at 51.8 %.
+- The band top, above which the lane pulls filament back, moves from
+  60 % to band_hi_pct (default 90 %), so the overpush is not undone.
+- MC_libre_set_fill / MC_libre_get_fill back the UART FILL command.
+  fill_pct <= 52 turns overpush off. RAM only.
+- Builds without UART_PROTOCOL_ENABLED keep upstream's behaviour.
+
+--- a/src/Motion_control.cpp
++++ b/src/Motion_control.cpp
+@@ -268,6 +268,14 @@ static int      g_libre_assist_max = 1000;  // PWM at buffer <= 50 % and cap (up
+ static int      g_libre_kick       = 1000;  // stall kick PWM (upstream 850)
+ static uint32_t g_libre_jam_ms     = 3000;  // buffer < 40 % this long -> jam latch (upstream 0)
+ static uint32_t g_libre_low_us[4]  = {0u, 0u, 0u, 0u};
++// Overpush (UART "FILL"): once the buffer drops below the band and the
++// lane starts pushing, keep pushing until the buffer reaches fill_pct, so
++// it holds a reserve and the lane runs fewer, longer pushes. The band top
++// (above it the lane pulls back) moves up to band_hi_pct to make room.
++// fill_pct <= 52 turns overpush off (upstream behaviour).
++static float    g_libre_fill_pct    = 75.0f;
++static float    g_libre_band_hi_pct = 90.0f;
++static uint8_t  g_libre_filling[4]  = {0, 0, 0, 0};
+ #define ON_USE_PWM_LO   ((float)g_libre_assist_min)
+ #define ON_USE_PWM_FAST ((float)g_libre_assist_max)
+ #define ON_USE_PWM_CAP  ((float)g_libre_assist_max)
+@@ -1530,7 +1538,12 @@ public:
+                 const float pct = MC_PULL_pct_f[CHx];
+ 
+                 constexpr float target_pct = MC_ON_USE_TARGET_PCT;
++#ifdef UART_PROTOCOL_ENABLED
++                const float band_hi =
++                    (g_libre_band_hi_pct > MC_ON_USE_BAND_HI_PCT) ? g_libre_band_hi_pct : MC_ON_USE_BAND_HI_PCT;
++#else
+                 constexpr float band_hi    = MC_ON_USE_BAND_HI_PCT;
++#endif
+ 
+                 float band_hi_eff = band_hi;
+ 
+@@ -1572,6 +1585,26 @@ public:
+ 
+                 retract_hys_active = 0;
+ 
++#ifdef UART_PROTOCOL_ENABLED
++                // Overpush: armed when the buffer falls below the band,
++                // released once it reaches fill_pct or leaves the band top.
++                if (pct < (target_pct - MC_ON_USE_BAND_LO_DELTA) && g_libre_fill_pct > target_pct)
++                    g_libre_filling[CHx] = 1u;
++                else if (pct >= g_libre_fill_pct || pct > band_hi_eff)
++                    g_libre_filling[CHx] = 0u;
++
++                if (g_libre_filling[CHx] && pct >= (target_pct - MC_ON_USE_BAND_LO_DELTA))
++                {
++                    // In the band but below fill_pct: keep pushing at the
++                    // low end of the curve, so the motor never restarts.
++                    on_use_need_move = true;
++                    on_use_abs_err   = g_libre_fill_pct - pct;
++                    x = -dir * pwm_lo;
++                    PID_pressure.clear();
++                    on_use_linear = true;
++                }
++                else
++#endif
+                 if (pct >= (target_pct - MC_ON_USE_BAND_LO_DELTA) && pct <= band_hi_eff)
+                 {
+                     x = 0.0f;
+@@ -3203,6 +3236,7 @@ void MC_libre_set_assist(uint8_t ch)
+         g_on_use_jam_latch[i] = 0u;
+         g_on_use_hi_pwm_us[i] = 0u;
+         g_libre_low_us[i] = 0u;
++        g_libre_filling[i] = 0u;
+     }
+ 
+     if (ch < kChCount)
+@@ -3271,4 +3305,19 @@ void MC_libre_get_tune(int *min_pwm, int *max_pwm, int *kick_pwm, uint32_t *jam_
+     *kick_pwm = g_libre_kick;
+     *jam_ms   = g_libre_jam_ms;
+ }
++
++// Overpush: push on to fill_pct once the lane starts, pull back only above
++// band_hi_pct. fill_pct <= 52 turns it off. RAM only.
++void MC_libre_set_fill(float fill_pct, float band_hi_pct)
++{
++    g_libre_fill_pct    = fill_pct;
++    g_libre_band_hi_pct = band_hi_pct;
++    for (uint8_t i = 0; i < kChCount; i++) g_libre_filling[i] = 0u;
++}
++
++void MC_libre_get_fill(float *fill_pct, float *band_hi_pct)
++{
++    *fill_pct    = g_libre_fill_pct;
++    *band_hi_pct = g_libre_band_hi_pct;
++}
+ #endif
+diff --git a/src/Motion_control.h b/src/Motion_control.h
+index 97df8c5..2d2fbb5 100644
+--- a/src/Motion_control.h
++++ b/src/Motion_control.h
+@@ -29,6 +29,8 @@ void    MC_libre_set_raw(uint8_t ch, bool on, int pwm, bool force = false);
+ bool    MC_libre_get_raw(uint8_t ch);
+ void    MC_libre_set_tune(int min_pwm, int max_pwm, int kick_pwm, uint32_t jam_ms);
+ void    MC_libre_get_tune(int *min_pwm, int *max_pwm, int *kick_pwm, uint32_t *jam_ms);
++void    MC_libre_set_fill(float fill_pct, float band_hi_pct);
++void    MC_libre_get_fill(float *fill_pct, float *band_hi_pct);
+ #endif
+ 
+ // platformio.ini: -DBAMBU_BUS_AMS_NUM

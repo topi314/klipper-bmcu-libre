@@ -32,12 +32,13 @@ like to add a licence so this can be simplified — please open an issue.
 
 | Path | Lines | Description |
 |---|---|---|
-| `src/uart_protocol.cpp` | 661 | The 8N1 ASCII command/response protocol on USART1 |
+| `src/uart_protocol.cpp` | 747 | The 8N1 ASCII command/response protocol on USART1 |
 | `src/uart_protocol.h` | 22 | Its public interface |
 | `patches/0001-…patch` | 59 | Call sites + `DISABLE_BAMBUBUS` guards in upstream files |
 | `patches/0002-…patch` | 15 | The `[env:bmcu_libre]` PlatformIO environment |
 | `patches/0003-…patch` | 273 | Feed-assist hooks for `RUN`/`STOP` (clears the jam latch on `RUN`), fixed-PWM override for `RAW`, buffer/latch readout, gestures off, non-blocking calibration load, watchdog-fed `CALIBRATE` |
 | `patches/0004-…patch` | 75 | Feed-assist tuning for low-torque motors: stronger PWM curve and kick, delayed jam latch, `TUNE` |
+| `patches/0005-…patch` | 114 | Feed-assist overpush: push on to a fill level, raised pull-back point, `FILL` |
 
 `uart_protocol_init()` also brakes all four motors at boot, before any command
 arrives, so a reboot (which every serial port open causes) cannot leave the
@@ -75,6 +76,7 @@ See [../docs/flashing.md](../docs/flashing.md) for flashing the result.
 - `STOP <ch>` ends feed assist or raw drive on the channel; the motor brakes. `RUN` on a channel clears the on_use jam latch, which upstream only clears on a filament reload.
 - `RAW <ch> [pct] [FEED|RETRACT] [FORCE]` drives the channel at a fixed speed (default 50 %) and direction (default `FEED`) until `STOP`, bypassing the state machine, so it also works on empty slots. `FEED` goes through the motor direction the firmware learned at `ENABLE`, so it means feed on every lane regardless of wiring. It replaces the original `SPEED`/`DIR` commands, which are gone; the reply is `RAW ok ch=N spd=P dir=FEED` (plus ` force=1`). Without `FORCE` a lane whose encoder is offline stays braked; `FORCE` drives it anyway, for bench work with the module open.
 - `TUNE` reports the feed-assist tuning; `TUNE <min> <max> <kick> <jam_ms>` sets it (patch 0004). Upstream pushes at 380 PWM just below the buffer band, rising to a 900 cap, kicks a stalled motor at 850 and latches the lane off the moment the buffer falls below 40 %. Low-torque motors don't turn below about 60 % with filament loaded, so that curve leaves them stalled until the latch trips. The defaults here are 700 / 1000 / 1000 and a 3000 ms grace period before the latch. The values live in RAM; the Klipper plugin re-sends them after every connect when `assist_*` is configured. The reply is `TUNE ok min=… max=… kick=… jam=…`.
+- `FILL` reports the overpush levels; `FILL <fill_pct> <band_hi_pct>` sets them (patch 0005). Upstream pushes only while the buffer is below 51.8 % and stops as soon as it is back above, so a lane runs many short pushes, each from standstill, with about 10 mm between the band and the 40 % jam threshold. With overpush, a lane that starts pushing keeps going at the low end of the curve until the buffer reaches `fill_pct` (default 75), and pulls filament back only above `band_hi_pct` (default 90, upstream 60). `fill_pct` of 52 or lower turns it off. RAM only, like `TUNE`. The reply is `FILL ok fill=… band_hi=…`.
 - `STATUS` adds `buf=` (buffer slider 0-100 %, 50 = neutral), `drv=` (motor powered) and `lat=` (jam latch holding the motor off) per channel. The old `spd=`/`dir=` fields are gone; `mot=1` covers feed assist and raw drive.
 - The buffer gestures (pull-and-release auto-unload, empty pull-out, hold-to-recalibrate) are off in this build: a toolhead retraction can mimic the auto-unload gesture mid-print.
 - `ENABLE` only loads a stored buffer calibration and reports `cal=0/1`; it never starts the interactive sweep. Run `CALIBRATE` once after every flash (see [../docs/flashing.md](../docs/flashing.md#calibrate-the-buffer-sliders)).
