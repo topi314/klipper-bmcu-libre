@@ -25,7 +25,12 @@ First, build the libre firmware:
 
 `build.sh` assembles a build tree from the pinned submodule, our `uart_protocol.*` sources and the patch set, then runs PlatformIO. It checks the submodule is on the pinned commit first and stops if it is not, rather than applying patches to a revision they were never written against.
 
-Then flash it:
+Then flash it. `tools/bmcu-flasher` is the upstream flasher as a submodule; apply our patch to it once after checking it out, so a reflash keeps the buffer calibration (see `cal=0` below):
+
+```bash
+git -C tools/bmcu-flasher apply ../patches/bmcu-flasher-keep-nvm.patch
+```
+
 
 ```bash
 # USB mode (Type-C mainboard with CH340 AutoDI):
@@ -127,17 +132,18 @@ screen /dev/serial/by-path/YOUR_PATH_HERE 115200
 Replace `YOUR_PATH_HERE` with the full path from `ls /dev/serial/by-path/`.
 
 - `mag=` per channel is `ok`, `low`, `high` or `offline`. `low`/`high` are the AS5600's magnet-strength flags and are normal on stock BMCU 370C modules (all four often read `low`); the encoder still counts and the Klipper extra treats them as healthy. Only `offline` means the encoder is not answering.
-- `cal=0` means the buffer sliders are not calibrated — see [Calibrate the buffer sliders](#calibrate-the-buffer-sliders) below. **Every flash erases the calibration**, so expect `cal=0` after each reflash.
+- `cal=0` means the buffer sliders are not calibrated — see [Calibrate the buffer sliders](#calibrate-the-buffer-sliders) below. `bmcu_flasher.py` erases only the code area by default (`--erase keep-nvm`), so the calibration in the last 4 KB of flash survives a reflash. A board that still has read protection on (all of them, until the first flash with this mode) is wiped once anyway, because lifting the protection erases the whole chip; keep-nvm then leaves it off, and every later flash keeps the calibration. `--erase all`, the GUI flasher, other flash tools and an unpatched `bmcu_flasher.py` wipe it and set read protection again, and then you get `cal=0`. If `[bmcu_feeder]` holds a saved `calibration`, the Klipper extra puts it back on connect, so you do not need to recalibrate (see below).
 - Opening the serial port reboots the BMCU (the CH340's control lines drive the BOOT/reset circuit). If you talk to it with your own script, keep RTS deasserted or the MCU stays in reset. Since this firmware version the motors are braked from boot; older builds left the driver inputs floating until `ENABLE`, which could spin a motor.
 
 ## Calibrate the buffer sliders
 
-Feed assist regulates against the buffer slider position, and the firmware also uses the calibration to tell an empty slot from a loaded one. It is stored in flash and must be done once after **every** flash:
+Feed assist regulates against the buffer slider position, and the firmware also uses the calibration to tell an empty slot from a loaded one. It is stored in the last 4 KB of flash. Do it once on a new board, and again after a full erase (`--erase all`, or any other flash tool):
 
 1. Unload filament from **all four slots** — the calibration doubles as the empty-slot reference.
 2. With Klipper stopped (or after `BMCU_DISCONNECT`), open the serial terminal and send `ENABLE`, then `CALIBRATE`.
 3. The firmware walks the slots in turn, lighting each one. When a slot shows **blue**, push its slider fully **down**; when it shows **red**, push it fully **up**. The first direction you push becomes the low end, so follow the colours.
 4. The reply is `CALIBRATE ok` (or `CALIBRATE failed` — just run it again). The next `ENABLE` reports `cal=1`.
+5. Reconnect (`BMCU_CONNECT`), run `BMCU_SAVE_CALIBRATION UNIT=name`, then `SAVE_CONFIG`. That stores the values as `calibration` in `[bmcu_feeder name]`. Whenever that unit later connects with `cal=0` (after a full erase, the GUI flasher, a new firmware from another tool), the extra writes them back to the board's flash and it is calibrated again without touching the sliders. Repeat steps 1–5 if you replace the board or a buffer module, since the values belong to its sensors.
 
 The watchdog is fed throughout, so taking your time per slot is fine.
 

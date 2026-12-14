@@ -382,3 +382,97 @@ class TestTune:
                             lambda: [('LINE', 'FILL ok fill=75 band_hi=90')])
         fs['a']._drain_lines()
         assert any('FILL ok fill=75' in m for m in shown)
+
+
+CAL_TEXT = """
+0: 1 0.0125 0.25 3.0
+1: -1 -0.5 0.3125 2.75
+2: 1 0 0.5 2.5
+3: 1 1.5 0.125 3.125"""
+
+
+class FakeConfigfile:
+    def __init__(self):
+        self.saved = {}
+
+    def set(self, section, option, value):
+        self.saved[(section, option)] = value
+
+
+class TestCalibration:
+    """The board's slider calibration round-trips through the config."""
+
+    def _enable(self, cal):
+        def patch(ms):
+            ms._readline_queue = [b"", ("ENABLE ok fil=1011 mag=low/low/low/low cal=%d\n" % cal).encode()]
+        return patch
+
+    def _build_cal(self, monkeypatch, cal_flag, params=None):
+        orig = MockSerial.__init__
+
+        def init(ms, *a, **k):
+            orig(ms, *a, **k)
+            self._enable(cal_flag)(ms)
+        monkeypatch.setattr(MockSerial, '__init__', init)
+        return _build(monkeypatch, SIX, feeder_params=params)
+
+    def test_parse_and_format_round_trip(self):
+        from klippy.extras.bmcu_feeder import (parse_calibration,
+                                               format_calibration)
+        cal = parse_calibration(CAL_TEXT)
+        assert cal[1] == (-1, -0.5, 0.3125, 2.75)
+        assert parse_calibration(format_calibration(cal)) == cal
+
+    def test_bad_option_is_config_error(self, monkeypatch):
+        with pytest.raises(Exception):
+            _build(monkeypatch, SIX,
+                   feeder_params={'a': {'calibration': "0: 1 0 1 2"}})
+
+    def test_restored_when_board_has_none(self, monkeypatch):
+        printer, fs, _ = self._build_cal(
+            monkeypatch, 0, {'a': {'calibration': CAL_TEXT}})
+        _connect(printer)
+        written = _serial_of(fs['a'])._written
+        assert b"CAL 1 -1 bf000000 3ea00000 40300000\n" in written
+        assert written.endswith(b"CAL save\n")
+        assert b"CAL" not in _serial_of(fs['b'])._written
+
+    def test_not_restored_when_board_is_calibrated(self, monkeypatch):
+        printer, fs, _ = self._build_cal(
+            monkeypatch, 1, {'a': {'calibration': CAL_TEXT}})
+        _connect(printer)
+        assert b"CAL" not in _serial_of(fs['a'])._written
+
+    def test_save_stages_config(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        cf = FakeConfigfile()
+        printer._objects['configfile'] = cf
+        _connect(printer)
+        a = fs['a']
+        _serial_of(a)._written = b""
+        printer.lookup_object('gcode')._commands['BMCU_SAVE_CALIBRATION'](
+            MockGcmd({'UNIT': 'a'}))
+        assert _serial_of(a)._written == b"CAL\n"
+        lines = [('LINE', 'CAL ch=%d pol=%d off=%s min=%s max=%s' % (
+                     i, -1 if i == 1 else 1, '3c4ccccd', '3e800000', '40400000'))
+                 for i in range(4)] + [('LINE', 'CAL end')]
+        monkeypatch.setattr(a._serial, 'get_lines', lambda: lines)
+        a._drain_lines()
+        text = cf.saved[('bmcu_feeder a', 'calibration')]
+        assert text.splitlines()[2] == "1: -1 0.0125000002 0.25 3"
+        from klippy.extras.bmcu_feeder import parse_calibration
+        assert parse_calibration(text)[1][0] == -1
+        assert any('SAVE_CONFIG' in m
+                   for m in printer.lookup_object('gcode')._responses)
+
+    def test_unrequested_reply_does_not_stage(self, monkeypatch):
+        printer, fs, _ = _build(monkeypatch, SIX)
+        cf = FakeConfigfile()
+        printer._objects['configfile'] = cf
+        _connect(printer)
+        a = fs['a']
+        monkeypatch.setattr(a._serial, 'get_lines', lambda: [
+            ('LINE', 'CAL ch=0 pol=1 off=0 min=0 max=3f800000'),
+            ('LINE', 'CAL end')])
+        a._drain_lines()
+        assert cf.saved == {}

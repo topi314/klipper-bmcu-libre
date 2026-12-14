@@ -102,6 +102,7 @@ The Klipper extra exposes the following gcode commands:
 | `BMCU_STOP CHANNEL=0` | Stop feed assist or raw drive on channel 0–3 |
 | `BMCU_RAW CHANNEL=0 SPEED=50 DIR=FEED` | Drive channel 0–3 at a fixed speed until `BMCU_STOP` (`DIR=FEED` or `RETRACT`; `FORCE=1` drives even with the encoder offline) |
 | `BMCU_TUNE MIN=700 MAX=1000` | Show or set feed-assist power, jam-latch delay and overpush fill level (see [configuration](docs/configuration.md)) |
+| `BMCU_SAVE_CALIBRATION` | Keep the buffer calibration in the config (then `SAVE_CONFIG`), so it is restored after a flash wipes it |
 | `BMCU_STATUS` | Report per-channel filament presence and motion state |
 | `SET_BMCU_SENSOR CHANNEL=0 ENABLE=0` | Disable/enable runout detection for channel 0–3 |
 

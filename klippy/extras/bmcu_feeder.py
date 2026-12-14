@@ -12,6 +12,7 @@ Phase 2 plan 02: GCode commands, polling timer, STATUS response parser.
 import serial
 import logging
 import re
+import struct
 import time as _time
 
 # ---------------------------------------------------------------------------
@@ -47,6 +48,46 @@ _TUNE_DEFAULTS = (700, 1000, 1000, 3000)
 _FILL_DEFAULTS = (75, 90)
 
 
+def _f32_hex(value):
+    """Float -> the 8-hex-digit IEEE-754 single the firmware's CAL uses."""
+    return struct.pack('>f', value).hex()
+
+
+def _hex_f32(text):
+    return struct.unpack('>f', bytes.fromhex(text))[0]
+
+
+def parse_calibration(text):
+    """Parse the [bmcu_feeder] `calibration` option: one line per connector
+    index, "<index>: <polarity> <offset> <v_min> <v_max>" (volts). Returns
+    {index: (pol, off, vmin, vmax)} with all four indices, or raises
+    ValueError."""
+    cal = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        idx, _, rest = line.partition(':')
+        fields = rest.split()
+        if len(fields) != 4:
+            raise ValueError("expected '<index>: <pol> <offset> <v_min> "
+                             "<v_max>', got %r" % line)
+        idx, pol = int(idx), int(fields[0])
+        off, vmin, vmax = (float(f) for f in fields[1:])
+        if idx not in range(4) or pol not in (1, -1) or not vmax > vmin:
+            raise ValueError("bad calibration line %r" % line)
+        cal[idx] = (pol, off, vmin, vmax)
+    if sorted(cal) != [0, 1, 2, 3]:
+        raise ValueError("calibration needs one line for each index 0-3")
+    return cal
+
+
+def format_calibration(cal):
+    """Inverse of parse_calibration, as a multi-line config value."""
+    return '\n' + '\n'.join(
+        "%d: %d %.9g %.9g %.9g" % ((i,) + tuple(cal[i])) for i in range(4))
+
+
 # ---------------------------------------------------------------------------
 # BmcuSerial — non-blocking serial I/O via Klipper reactor fd-watching
 # ---------------------------------------------------------------------------
@@ -68,6 +109,7 @@ class BmcuSerial:
         # Set once a read or write fails (USB unplugged or reset). The port
         # is then dead: it stays unwatched and send() does nothing.
         self.failed = False
+        self.cal_loaded = True
 
     def connect(self):
         """Open serial port, wait for BOOT, send ENABLE, and register fd with reactor."""
@@ -104,6 +146,9 @@ class BmcuSerial:
             resp = s.readline().decode('ascii', errors='replace').strip()
             logger.info("BMCU: ENABLE attempt %d response: %s" % (attempt + 1, resp))
             if resp.startswith("ENABLE ok"):
+                # cal=0: no buffer-slider calibration on the board (a flash
+                # or full erase wiped it); the feeder may restore one.
+                self.cal_loaded = 'cal=0' not in resp.split()
                 break
             logger.warning("BMCU: ENABLE attempt %d failed, retrying..." % (attempt + 1))
             if attempt < MAX_ENABLE_ATTEMPTS - 1:
@@ -361,6 +406,15 @@ class BmcuFeeder:
                     "BMCU: assist_band_hi_pct must be >= assist_fill_pct")
         else:
             self._fill = None
+        # Buffer-slider calibration kept in the config (BMCU_SAVE_CALIBRATION
+        # + SAVE_CONFIG). Sent to the board on connect when it reports cal=0.
+        cal_text = config.get('calibration', None)
+        try:
+            self._calibration = (parse_calibration(cal_text)
+                                 if cal_text else None)
+        except ValueError as e:
+            raise config.error("BMCU: calibration: %s" % e)
+        self._cal_capture = None
         self._serial = None
         self._connect_error = None
         self._poll_timer_handle = None
@@ -426,6 +480,7 @@ class BmcuFeeder:
             serial_obj.connect()
             self._serial = serial_obj
             self._send_tune()
+            self._restore_calibration()
         except Exception as e:
             self._serial = None
             self._connect_error = (
@@ -539,6 +594,61 @@ class BmcuFeeder:
         if self._fill is not None and self._serial is not None:
             self._serial.send("FILL %d %d\n" % tuple(self._fill))
 
+    def _restore_calibration(self):
+        """Board without a calibration (cal=0) and one in the config: stage
+        all four channels and save them to the board's flash."""
+        if (self._calibration is None or self._serial is None
+                or self._serial.cal_loaded):
+            return
+        for idx in range(4):
+            pol, off, vmin, vmax = self._calibration[idx]
+            self._serial.send("CAL %d %d %s %s %s\n" % (
+                idx, pol, _f32_hex(off), _f32_hex(vmin), _f32_hex(vmax)))
+        self._serial.send("CAL save\n")
+        logging.info("BMCU unit %s: board has no calibration, restoring the "
+                     "one from the config" % self._unit_label())
+
+    def _cmd_save_calibration(self, gcmd):
+        """BMCU_SAVE_CALIBRATION [UNIT=]: read the board's buffer-slider
+        calibration and stage it as `calibration` in [bmcu_feeder] for
+        SAVE_CONFIG. The result shows on the next status poll."""
+        if self._serial is None:
+            gcmd.respond_info("BMCU unit %s: not connected"
+                              % self._unit_label())
+            return
+        self._cal_capture = {}
+        self._serial.send("CAL\n")
+
+    def _handle_cal_line(self, content):
+        label = self._unit_label()
+        if content == 'CAL saved':
+            self._serial.cal_loaded = True
+            self.gcode.respond_info(
+                "BMCU unit %s: calibration restored from the config" % label)
+        elif content == 'CAL none':
+            self._cal_capture = None
+            self.gcode.respond_info(
+                "BMCU unit %s: no calibration on the board; run CALIBRATE "
+                "first" % label)
+        elif content.startswith('CAL ch=') and self._cal_capture is not None:
+            f = dict(kv.split('=', 1) for kv in content.split()[1:])
+            self._cal_capture[int(f['ch'])] = (
+                int(f['pol']), _hex_f32(f['off']), _hex_f32(f['min']),
+                _hex_f32(f['max']))
+        elif content == 'CAL end' and self._cal_capture is not None:
+            cal, self._cal_capture = self._cal_capture, None
+            if sorted(cal) != [0, 1, 2, 3]:
+                self.gcode.respond_info(
+                    "BMCU unit %s: incomplete calibration reply" % label)
+                return
+            configfile = self.printer.lookup_object('configfile')
+            configfile.set(self.object_name, 'calibration',
+                           format_calibration(cal))
+            self._calibration = cal
+            self.gcode.respond_info(
+                "BMCU unit %s: calibration staged for [%s]; run SAVE_CONFIG "
+                "to keep it" % (label, self.object_name))
+
     def _cmd_tune(self, gcmd):
         """BMCU_TUNE [UNIT=] [MIN=] [MAX=] [KICK=] [JAM_MS=] [FILL=]
         [BAND_HI=]: show or set the feed-assist tuning and overpush. Unset
@@ -587,6 +697,7 @@ class BmcuFeeder:
             self._serial = BmcuSerial(self.serial_port, self.baud, self.reactor)
             self._serial.connect()
             self._send_tune()
+            self._restore_calibration()
             self._poll_timer_handle = self.reactor.register_timer(
                 self._poll_status,
                 self.reactor.monotonic() + self.poll_interval)
@@ -700,6 +811,8 @@ class BmcuFeeder:
                 self._handle_serial_error(content)
             elif content.startswith('STATUS ok'):
                 self._dispatch_status_line(content)
+            elif content.startswith('CAL '):
+                self._handle_cal_line(content)
             elif (content.startswith('TUNE ') or content.startswith('FILL ')
                   or content.startswith('ERR')):
                 self.gcode.respond_info(
@@ -1121,6 +1234,9 @@ class BmcuRegistry:
             desc="Show or set BMCU feed-assist tuning [UNIT=name] [MIN=0-1000]"
                  " [MAX=0-1000] [KICK=0-1000] [JAM_MS=0-60000]"
                  " [FILL=0-100] [BAND_HI=60-100]")
+        reg('BMCU_SAVE_CALIBRATION', self._per_unit('_cmd_save_calibration'),
+            desc="Store the board's buffer calibration in the config for "
+                 "SAVE_CONFIG [UNIT=name]")
         reg('BMCU_CONNECT', self._per_unit('_cmd_connect'),
             desc="Reconnect BMCU serial port after flashing [UNIT=name]")
 

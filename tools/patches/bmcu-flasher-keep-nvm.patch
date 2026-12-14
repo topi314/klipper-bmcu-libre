@@ -1,0 +1,336 @@
+Subject: [PATCH] bmcu_flasher: keep the settings area across reflashes
+
+Applied by klipper-bmcu-libre to the tools/bmcu-flasher submodule:
+  git -C tools/bmcu-flasher apply ../patches/bmcu-flasher-keep-nvm.patch
+
+The CLI defaults to --erase keep-nvm: erase only the 60 KB code area,
+skip the option-byte steps while read protection is off, and never set
+it again (lifting it erases the whole chip). --erase all keeps the old
+behaviour.
+
+diff --git a/README.md b/README.md
+index ba3dc99..4a8feae 100644
+--- a/README.md
++++ b/README.md
+@@ -109,6 +109,7 @@ python3 bmcu_flasher.py firmware.bin --mode usb
+ ```bash
+   python3 bmcu_flasher.py firmware.bin --mode ttl --port /dev/ttyUSB0
+ ```
++- The CLI erases only the code area by default (`--erase keep-nvm`). The last 4 KB of flash, which holds the buffer calibration and other settings, survives a reflash. Lifting read protection erases the whole chip, so the first keep-nvm flash of a protected board still wipes it once; keep-nvm then leaves protection off instead of setting it again. `--erase all` wipes the whole chip and sets read protection again, like the GUI does.
+ 
+ ## License
+ MIT - see LICENSE.
+diff --git a/bmcu_flasher.py b/bmcu_flasher.py
+index 162d69f..b9767c7 100755
+--- a/bmcu_flasher.py
++++ b/bmcu_flasher.py
+@@ -84,6 +84,11 @@ def build_read_cfg(bit_mask: int) -> bytes:
+ 
+ CFG_MASK_RDPR_USER_DATA_WPR = 0x07
+ CH32V203C8_FLASH_KB = 64
++# The firmware keeps its settings (buffer calibration, learned motor
++# direction, per-slot filament data) in the last 4 KB of flash, from
++# 0x0800F000 (Flash_saves.h, FLASH_NVM_BASE_ADDR). keep_nvm erases only the
++# code area below it, so those settings survive a reflash.
++NVM_KB = 4
+ 
+ def build_write_cfg(bit_mask: int, data: bytes) -> bytes:
+     payload = bytes([CMD_WRITE_CFG]) + u16_le(2 + len(data)) + bytes([bit_mask & 0xFF, 0x00]) + data
+@@ -303,6 +308,7 @@ def flash_firmware(
+     trace: bool = False,
+     log_cb=None,
+     progress_cb=None,
++    keep_nvm: bool = False,
+ ):
+     if mode not in ("usb", "ttl"):
+         raise ValueError("bad mode")
+@@ -382,6 +388,12 @@ def flash_firmware(
+         _log(log_cb, "WARN", f"flash_kb forced to {CH32V203C8_FLASH_KB} (CH32V203C8T6)")
+     flash_kb = CH32V203C8_FLASH_KB
+     flash_bytes = flash_kb * 1024
++    erase_kb = flash_kb - NVM_KB if keep_nvm else flash_kb
++    if len(fw_pad) > erase_kb * 1024:
++        isp.close()
++        raise RuntimeError(
++            f"firmware ({len(fw)} B) does not fit below the settings area "
++            f"({erase_kb} KB); flash with --erase all")
+ 
+     _log(log_cb, "INFO", "stage read_cfg (A7)")
+     code, cfg = isp.txrx(build_read_cfg(BMCU_CFG_MASK), CMD_READ_CFG, 1.2)
+@@ -397,121 +409,133 @@ def flash_firmware(
+         _log(log_cb, "INFO", f"uid={uid.hex('-')}")
+     _log(log_cb, "INFO", f"cfg_rdpr_user={cfg12[0:4].hex()} cfg_data={cfg12[4:8].hex()} cfg_wpr={wpr.hex()}")
+ 
+-    # WCHTool preamble (USB+TTL):
+-    # A8(step1) -> A7 -> A2(01) -> re-enter ISP -> (A1+A7)x2 -> A8(step2) -> A7
+-    _log(log_cb, "INFO", "wchtool: stage write_cfg step1 (A8)")
+-    cfg12_a = bytearray(cfg12)
+-    cfg12_a[0:4] = b"\xA5\x5A\x3F\xC0"
+-    cfg12_a[4:8] = b"\x00\xFF\x00\xFF"
+-    cfg12_a[8:12] = b"\xFF\xFF\xFF\xFF"
+-
+-    code, _ = isp.txrx(build_write_cfg(CFG_MASK_RDPR_USER_DATA_WPR, bytes(cfg12_a)), CMD_WRITE_CFG, 2.0)
+-    if code != 0x00:
+-        isp.close()
+-        raise RuntimeError("write_cfg (wchtool step1) failed")
++    # Read protection on (RDPR != A5): lifting it makes the chip erase its
++    # whole flash, settings area included. WCHTool lifts it (step1) and then
++    # sets it again (step2), so every flash wipes everything. keep_nvm skips
++    # the preamble while protection is off and never sets it again, so only
++    # the first flash of a protected board loses the settings.
++    rdp_open = cfg12[0] == 0xA5 and cfg12[1] == 0x5A
++    if keep_nvm and rdp_open:
++        _log(log_cb, "INFO", "read protection off: skipping option bytes (keeps settings)")
++    else:
++        if keep_nvm:
++            _log(log_cb, "WARN", "read protection on: lifting it erases the whole chip once, settings included")
++        # WCHTool preamble (USB+TTL):
++        # A8(step1) -> A7 -> A2(01) -> re-enter ISP -> (A1+A7)x2 -> A8(step2) -> A7
++        _log(log_cb, "INFO", "wchtool: stage write_cfg step1 (A8)")
++        cfg12_a = bytearray(cfg12)
++        cfg12_a[0:4] = b"\xA5\x5A\x3F\xC0"
++        cfg12_a[4:8] = b"\x00\xFF\x00\xFF"
++        cfg12_a[8:12] = b"\xFF\xFF\xFF\xFF"
++
++        code, _ = isp.txrx(build_write_cfg(CFG_MASK_RDPR_USER_DATA_WPR, bytes(cfg12_a)), CMD_WRITE_CFG, 2.0)
++        if code != 0x00:
++            isp.close()
++            raise RuntimeError("write_cfg (wchtool step1) failed")
+ 
+-    code, cfg = isp.txrx(build_read_cfg(BMCU_CFG_MASK), CMD_READ_CFG, 1.2)
+-    if code != 0x00 or len(cfg) < 14:
+-        isp.close()
+-        raise RuntimeError("read_cfg after write_cfg (wchtool step1) failed")
++        code, cfg = isp.txrx(build_read_cfg(BMCU_CFG_MASK), CMD_READ_CFG, 1.2)
++        if code != 0x00 or len(cfg) < 14:
++            isp.close()
++            raise RuntimeError("read_cfg after write_cfg (wchtool step1) failed")
+ 
+-    cfg12 = bytearray(cfg[2:14])
+-    wpr = bytes(cfg12[8:12])
+-    uid = cfg[-8:] if len(cfg) >= 8 else b""
+-    if len(uid) == 8:
+-        _log(log_cb, "INFO", f"uid={uid.hex('-')}")
+-    _log(log_cb, "INFO", f"cfg_after_step1 rdpr_user={cfg12[0:4].hex()} cfg_data={cfg12[4:8].hex()} cfg_wpr={wpr.hex()}")
++        cfg12 = bytearray(cfg[2:14])
++        wpr = bytes(cfg12[8:12])
++        uid = cfg[-8:] if len(cfg) >= 8 else b""
++        if len(uid) == 8:
++            _log(log_cb, "INFO", f"uid={uid.hex('-')}")
++        _log(log_cb, "INFO", f"cfg_after_step1 rdpr_user={cfg12[0:4].hex()} cfg_data={cfg12[4:8].hex()} cfg_wpr={wpr.hex()}")
+ 
+-    _log(log_cb, "INFO", "wchtool: stage isp_end reason=0x01 (apply option bytes)")
+-    try:
+-        isp.txrx(build_isp_end(1), CMD_ISP_END, 1.2)
+-    except Exception:
+-        pass
++        _log(log_cb, "INFO", "wchtool: stage isp_end reason=0x01 (apply option bytes)")
++        try:
++            isp.txrx(build_isp_end(1), CMD_ISP_END, 1.2)
++        except Exception:
++            pass
+ 
+-    if mode == "usb":
+-        if not autodi:
+-            isp.close()
+-            raise RuntimeError("autodi missing (usb)")
+-        _log(log_cb, "INFO", "usb: re-enter bootloader (autodi)")
+-        end = time.monotonic() + 2.5
+-        last_err = None
+-        while True:
+-            try:
+-                isp.flush()
+-                set_lines(isp, autodi[0], autodi[1], autodi[2])
+-                time.sleep(0.02)
+-                pulse_reset(isp, autodi[0], autodi[2])
+-                time.sleep(0.08)
+-                isp.flush()
+-                code2, data2 = isp.txrx(identify_pkt, CMD_IDENTIFY, 0.8)
+-                if code2 == 0x00 and len(data2) >= 2:
+-                    break
+-                last_err = RuntimeError("identify bad response")
+-            except Exception as e:
+-                last_err = e
+-            if time.monotonic() >= end:
+-                isp.close()
+-                raise RuntimeError(f"identify failed (usb) after isp_end(01). last={last_err}")
+-            time.sleep(0.10)
+-    else:
+-        _log(log_cb, "ACTION", "ttl: re-enter bootloader now (hold BOOT, tap RESET). waiting for ISP...")
+-        end = time.monotonic() + 12.0
+-        last_err = None
+-        while True:
+-            try:
+-                isp.flush()
+-                code2, data2 = isp.txrx(identify_pkt, CMD_IDENTIFY, 0.8)
+-                if code2 == 0x00 and len(data2) >= 2:
+-                    break
+-                last_err = RuntimeError("identify bad response")
+-            except Exception as e:
+-                last_err = e
+-            if time.monotonic() >= end:
++        if mode == "usb":
++            if not autodi:
+                 isp.close()
+-                raise RuntimeError(f"identify failed (ttl) after isp_end(01). last={last_err}")
+-            time.sleep(0.15)
++                raise RuntimeError("autodi missing (usb)")
++            _log(log_cb, "INFO", "usb: re-enter bootloader (autodi)")
++            end = time.monotonic() + 2.5
++            last_err = None
++            while True:
++                try:
++                    isp.flush()
++                    set_lines(isp, autodi[0], autodi[1], autodi[2])
++                    time.sleep(0.02)
++                    pulse_reset(isp, autodi[0], autodi[2])
++                    time.sleep(0.08)
++                    isp.flush()
++                    code2, data2 = isp.txrx(identify_pkt, CMD_IDENTIFY, 0.8)
++                    if code2 == 0x00 and len(data2) >= 2:
++                        break
++                    last_err = RuntimeError("identify bad response")
++                except Exception as e:
++                    last_err = e
++                if time.monotonic() >= end:
++                    isp.close()
++                    raise RuntimeError(f"identify failed (usb) after isp_end(01). last={last_err}")
++                time.sleep(0.10)
++        else:
++            _log(log_cb, "ACTION", "ttl: re-enter bootloader now (hold BOOT, tap RESET). waiting for ISP...")
++            end = time.monotonic() + 12.0
++            last_err = None
++            while True:
++                try:
++                    isp.flush()
++                    code2, data2 = isp.txrx(identify_pkt, CMD_IDENTIFY, 0.8)
++                    if code2 == 0x00 and len(data2) >= 2:
++                        break
++                    last_err = RuntimeError("identify bad response")
++                except Exception as e:
++                    last_err = e
++                if time.monotonic() >= end:
++                    isp.close()
++                    raise RuntimeError(f"identify failed (ttl) after isp_end(01). last={last_err}")
++                time.sleep(0.15)
+ 
+-    _log(log_cb, "INFO", "bootloader detected again (after isp_end(01))")
++        _log(log_cb, "INFO", "bootloader detected again (after isp_end(01))")
+ 
+-    for _ in range(2):
+-        code2, data2 = isp.txrx(identify_pkt, CMD_IDENTIFY, 1.0)
+-        if code2 != 0x00 or len(data2) < 2:
++        for _ in range(2):
++            code2, data2 = isp.txrx(identify_pkt, CMD_IDENTIFY, 1.0)
++            if code2 != 0x00 or len(data2) < 2:
++                isp.close()
++                raise RuntimeError("identify failed after re-enter (wchtool)")
++            code, cfg = isp.txrx(build_read_cfg(BMCU_CFG_MASK), CMD_READ_CFG, 1.2)
++            if code != 0x00 or len(cfg) < 14:
++                isp.close()
++                raise RuntimeError("read_cfg failed after re-enter (wchtool)")
++
++        cfg12 = bytearray(cfg[2:14])
++        wpr = bytes(cfg12[8:12])
++        uid = cfg[-8:] if len(cfg) >= 8 else b""
++        if len(uid) == 8:
++            _log(log_cb, "INFO", f"uid={uid.hex('-')}")
++        _log(log_cb, "INFO", f"cfg_after_reenter rdpr_user={cfg12[0:4].hex()} cfg_data={cfg12[4:8].hex()} cfg_wpr={wpr.hex()}")
++
++    if not keep_nvm:
++        _log(log_cb, "INFO", "wchtool: stage write_cfg step2 (A8)")
++        cfg12_b = bytearray(cfg12)
++        cfg12_b[0:4] = b"\xFF\xFF\x3F\xC0"
++        cfg12_b[4:8] = b"\x00\x00\x00\x00"
++        cfg12_b[8:12] = b"\xFF\xFF\xFF\xFF"
++
++        code, _ = isp.txrx(build_write_cfg(CFG_MASK_RDPR_USER_DATA_WPR, bytes(cfg12_b)), CMD_WRITE_CFG, 2.0)
++        if code != 0x00:
+             isp.close()
+-            raise RuntimeError("identify failed after re-enter (wchtool)")
++            raise RuntimeError("write_cfg (wchtool step2) failed")
++
+         code, cfg = isp.txrx(build_read_cfg(BMCU_CFG_MASK), CMD_READ_CFG, 1.2)
+         if code != 0x00 or len(cfg) < 14:
+             isp.close()
+-            raise RuntimeError("read_cfg failed after re-enter (wchtool)")
++            raise RuntimeError("read_cfg after write_cfg (wchtool step2) failed")
+ 
+-    cfg12 = bytearray(cfg[2:14])
+-    wpr = bytes(cfg12[8:12])
+-    uid = cfg[-8:] if len(cfg) >= 8 else b""
+-    if len(uid) == 8:
+-        _log(log_cb, "INFO", f"uid={uid.hex('-')}")
+-    _log(log_cb, "INFO", f"cfg_after_reenter rdpr_user={cfg12[0:4].hex()} cfg_data={cfg12[4:8].hex()} cfg_wpr={wpr.hex()}")
+-
+-    _log(log_cb, "INFO", "wchtool: stage write_cfg step2 (A8)")
+-    cfg12_b = bytearray(cfg12)
+-    cfg12_b[0:4] = b"\xFF\xFF\x3F\xC0"
+-    cfg12_b[4:8] = b"\x00\x00\x00\x00"
+-    cfg12_b[8:12] = b"\xFF\xFF\xFF\xFF"
+-
+-    code, _ = isp.txrx(build_write_cfg(CFG_MASK_RDPR_USER_DATA_WPR, bytes(cfg12_b)), CMD_WRITE_CFG, 2.0)
+-    if code != 0x00:
+-        isp.close()
+-        raise RuntimeError("write_cfg (wchtool step2) failed")
+-
+-    code, cfg = isp.txrx(build_read_cfg(BMCU_CFG_MASK), CMD_READ_CFG, 1.2)
+-    if code != 0x00 or len(cfg) < 14:
+-        isp.close()
+-        raise RuntimeError("read_cfg after write_cfg (wchtool step2) failed")
+-
+-    cfg12 = bytearray(cfg[2:14])
+-    wpr = bytes(cfg12[8:12])
+-    uid = cfg[-8:] if len(cfg) >= 8 else b""
+-    if len(uid) == 8:
+-        _log(log_cb, "INFO", f"uid={uid.hex('-')}")
+-    _log(log_cb, "INFO", f"cfg_after_step2 rdpr_user={cfg12[0:4].hex()} cfg_data={cfg12[4:8].hex()} cfg_wpr={wpr.hex()}")
++        cfg12 = bytearray(cfg[2:14])
++        wpr = bytes(cfg12[8:12])
++        uid = cfg[-8:] if len(cfg) >= 8 else b""
++        if len(uid) == 8:
++            _log(log_cb, "INFO", f"uid={uid.hex('-')}")
++        _log(log_cb, "INFO", f"cfg_after_step2 rdpr_user={cfg12[0:4].hex()} cfg_data={cfg12[4:8].hex()} cfg_wpr={wpr.hex()}")
+ 
+     _log(log_cb, "INFO", "stage isp_key (A3)")
+     if seed_random:
+@@ -573,14 +597,17 @@ def flash_firmware(
+ 
+         _log(log_cb, "INFO", "unprotect ok")
+ 
+-    _log(log_cb, "INFO", f"stage erase sectors={flash_kb} (full erase)")
+-    code, _ = isp.txrx(build_erase(flash_kb), CMD_ERASE, 12.0)
++    if keep_nvm:
++        _log(log_cb, "INFO", f"stage erase sectors={erase_kb} (keeping the last {NVM_KB} KB: calibration and settings)")
++    else:
++        _log(log_cb, "INFO", f"stage erase sectors={flash_kb} (full erase)")
++    code, _ = isp.txrx(build_erase(erase_kb), CMD_ERASE, 12.0)
+     if code != 0x00:
+         isp.close()
+         raise RuntimeError("erase failed")
+     _log(log_cb, "INFO", "erase ok")
+ 
+-    tail_addr = ((flash_bytes - BMCU_CHUNK) // BMCU_CHUNK) * BMCU_CHUNK
++    tail_addr = ((erase_kb * 1024 - BMCU_CHUNK) // BMCU_CHUNK) * BMCU_CHUNK
+     ff_enc = xor_crypt(b"\xFF" * BMCU_CHUNK, xor_key)
+     code, _ = isp.txrx(build_verify(tail_addr, 0x00, ff_enc), CMD_VERIFY, 1.8)
+     if code != 0x00:
+@@ -903,7 +930,9 @@ def main():
+     ap.add_argument("--parity", choices=["N", "E", "O"], default="N")
+     ap.add_argument("--trace", action="store_true")
+ 
+-    ap.add_argument("--erase", choices=["all"], default="all")
++    # keep-nvm (default): erase the code area only, so the buffer
++    # calibration survives. all: erase everything (factory reset).
++    ap.add_argument("--erase", choices=["keep-nvm", "all"], default="keep-nvm")
+ 
+     args = ap.parse_args()
+ 
+@@ -946,6 +975,7 @@ def main():
+         trace=bool(args.trace),
+         log_cb=log_cb,
+         progress_cb=prog_cb,
++        keep_nvm=(args.erase == "keep-nvm"),
+     )
+ 
+ if __name__ == "__main__":

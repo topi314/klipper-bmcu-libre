@@ -15,6 +15,8 @@
  *              FORCE also drives while the lane's encoder is offline.
  *   CALIBRATE  interactive buffer-slider sweep (LED-guided), stored in flash.
  *              ENABLE only loads a stored calibration and reports cal=0/1.
+ *   CAL        read the stored calibration; CAL <ch> ... + CAL save restore
+ *              one taken earlier (the Klipper plugin keeps a copy).
  *
  * Writing the PWM directly, as earlier versions did, is overwritten by the
  * state machine within one loop pass as soon as filament is present.
@@ -32,6 +34,7 @@
 #include "many_soft_AS5600.h"
 #include "ADC_DMA.h"
 #include "MC_PULL_calibration.h"
+#include "Flash_saves.h"
 #include "hal/time_hw.h"
 #include <string.h>
 #include <stdio.h>
@@ -562,6 +565,101 @@ static void cmd_disable(const char *args) {
     usart2_send_string("DISABLE ok\n");
 }
 
+/* ---------- CAL command ---------- */
+
+/* Copy of the slider calibration, so a host can keep it and put it back
+   after a flash or a full erase wiped the NVM page. Floats travel as their
+   IEEE-754 bit patterns in hex, so the round trip is exact.
+
+   CAL                              -- 4x "CAL ch=N pol=P off=X min=X max=X",
+                                       then "CAL end"; "CAL none" if nothing
+                                       is stored
+   CAL <ch> <pol> <off> <min> <max> -- stage one channel (pol 1 or -1)
+   CAL save                         -- write all four staged channels to
+                                       flash and apply them; "CAL saved" */
+static float    cal_st_off[4], cal_st_min[4], cal_st_max[4];
+static int8_t   cal_st_pol[4];
+static uint8_t  cal_st_mask = 0;
+
+static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static float    u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static bool     f_ok(float f) { return (f == f) && f > -100.0f && f < 100.0f; }
+
+/* "<ch> <pol> <off> <min> <max>": ch and pol decimal, the floats as hex bits. */
+static bool cal_parse(const char *p, long *ch, long *pol, uint32_t u[3]) {
+    char *end;
+    *ch = strtol(p, &end, 10);
+    if (end == p) return false;
+    p = end;
+    *pol = strtol(p, &end, 10);
+    if (end == p) return false;
+    p = end;
+    for (int i = 0; i < 3; i++) {
+        u[i] = (uint32_t)strtoul(p, &end, 16);
+        if (end == p) return false;
+        p = end;
+    }
+    while (*p == ' ') p++;
+    return *p == '\0';
+}
+
+static void cmd_cal(const char *args) {
+    const char *p = args;
+    while (*p == ' ') p++;
+    char resp[64];
+
+    if (*p == '\0') {
+        float offs[4], vmin[4], vmax[4];
+        int8_t pol[4];
+        if (!Flash_MC_PULL_cal_read(offs, vmin, vmax, pol)) {
+            usart2_send_string("CAL none\n");
+            return;
+        }
+        for (int ch = 0; ch < 4; ch++) {
+            snprintf(resp, sizeof(resp), "CAL ch=%d pol=%d off=%08lx min=%08lx max=%08lx\n",
+                     ch, (int)pol[ch], (unsigned long)f2u(offs[ch]),
+                     (unsigned long)f2u(vmin[ch]), (unsigned long)f2u(vmax[ch]));
+            usart2_send_string(resp);
+        }
+        usart2_send_string("CAL end\n");
+        return;
+    }
+
+    if (strcmp(p, "save") == 0) {
+        if (cal_st_mask != 0x0F) { usart2_send_string("ERR CAL stage all 4 channels first\n"); return; }
+        IWDG->CTLR = 0xAAAA;
+        if (!Flash_MC_PULL_cal_write_all(cal_st_off, cal_st_min, cal_st_max, cal_st_pol)) {
+            usart2_send_string("ERR CAL flash write failed\n");
+            return;
+        }
+        cal_st_mask = 0;
+        if (hw_enabled) cal_loaded = MC_PULL_calibration_load();
+        IWDG->CTLR = 0xAAAA;
+        usart2_send_string("CAL saved\n");
+        return;
+    }
+
+    long ch, pol;
+    uint32_t u[3];
+    if (!cal_parse(p, &ch, &pol, u)) {
+        usart2_send_string("ERR usage: CAL | CAL <ch> <pol> <off> <min> <max> | CAL save\n");
+        return;
+    }
+    const float off = u2f(u[0]), vmin = u2f(u[1]), vmax = u2f(u[2]);
+    if (ch < 0 || ch > 3 || (pol != 1 && pol != -1) ||
+        !f_ok(off) || !f_ok(vmin) || !f_ok(vmax) || !(vmax > vmin)) {
+        usart2_send_string("ERR CAL out of range\n");
+        return;
+    }
+    cal_st_off[ch] = off;
+    cal_st_min[ch] = vmin;
+    cal_st_max[ch] = vmax;
+    cal_st_pol[ch] = (int8_t)pol;
+    cal_st_mask |= (uint8_t)(1u << ch);
+    snprintf(resp, sizeof(resp), "CAL staged ch=%ld\n", ch);
+    usart2_send_string(resp);
+}
+
 /* ---------- command dispatch ---------- */
 
 static void dispatch_command(const char *line) {
@@ -571,6 +669,8 @@ static void dispatch_command(const char *line) {
         cmd_disable(line + 7);
     } else if (strncmp(line, "STATUS", 6) == 0) {
         send_status_response();
+    } else if (strncmp(line, "CAL", 3) == 0 && (line[3] == '\0' || line[3] == ' ')) {
+        cmd_cal(line + 3);
     } else if (strncmp(line, "CALIBRATE", 9) == 0) {
         if (!hw_enabled) { usart2_send_string("ERR not enabled\n"); return; }
         cmd_calibrate();
